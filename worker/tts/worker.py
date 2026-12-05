@@ -135,7 +135,8 @@ class TTSWorker:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def _start_job_heartbeat(self, job_id: str) -> None:
-        """Start a background thread that updates the worker heartbeat in Redis."""
+        """Start a background thread that updates the worker heartbeat in
+        Redis and renews the coordinator claim lease (#125 item 6)."""
         self._heartbeat_stop.clear()
 
         def _beat():
@@ -148,6 +149,14 @@ class TTSWorker:
                     )
                 except Exception as e:
                     logger.warning("Heartbeat update failed: %s", e)
+                #125 item 6: also renew the coordinator claim lease while
+                # the job runs — heartbeat_worker extends the unexpired
+                # job_claims lease, so a job outlasting claim_lease_seconds
+                # is not reclaimed and /complete is not stale_claim.
+                try:
+                    self.heartbeat(job_id)
+                except Exception as e:
+                    logger.warning("Coordinator heartbeat failed: %s", e)
                 self._heartbeat_stop.wait(self._heartbeat_interval)
 
         self._heartbeat_thread = threading.Thread(target=_beat, daemon=True)

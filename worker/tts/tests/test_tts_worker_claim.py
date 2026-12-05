@@ -7,6 +7,7 @@ the authoritative job row, so the run loop must not do broad node job reads.
 """
 
 import json
+import time
 
 from worker.tts.worker import RecipeRunner, TTSWorker
 
@@ -44,6 +45,7 @@ class RecordingRedis:
         self.hdels: list = []
         self.lrems: list = []
         self.deleted: list = []
+        self.sets: list = []
 
     def blmove(self, *args, **kwargs):
         return self.message
@@ -63,6 +65,10 @@ class RecordingRedis:
     def delete(self, name):
         self.deleted.append(name)
         return 1
+
+    def set(self, name, value, ex=None):
+        self.sets.append((name, value, ex))
+        return True
 
 
 class RecordingHttp:
@@ -213,3 +219,58 @@ def test_run_loop_does_not_read_jobs_broadly(monkeypatch):
     gets = [c for c in http.calls if c["method"] == "GET"]
     assert not gets, f"broad node job reads must be gone (#125 item 5): {gets}"
     assert any(c["url"].endswith("/jobs/j1/claim") for c in http.calls)
+
+
+class SlowRunner(RecipeRunner):
+    """Simulates a recipe that runs longer than the claim lease interval."""
+
+    def __init__(self, duration: float):
+        self.duration = duration
+
+    def run(self, image, input_dir, output_dir, env, models_dir=None):
+        time.sleep(self.duration)
+        return 0
+
+
+def test_process_job_renews_coordinator_lease_while_processing(tmp_path, monkeypatch):
+    #125 item 6: a job running longer than the claim lease must keep its
+    # claim valid. The per-job heartbeat thread renews the coordinator
+    # lease (POST /workers/{id}/heartbeat) while process_job runs, so
+    # /complete is not rejected stale_claim once the lease window passes.
+    package_dir = tmp_path / "pkg"
+    package_dir.mkdir()
+    (package_dir / "book.epub").write_bytes(b"epub-bytes")
+    storage_root = tmp_path / "storage"
+
+    http = RecordingHttp()
+    redis = RecordingRedis()
+    worker = TTSWorker(
+        _settings(storage_root=str(storage_root)),
+        runner=SlowRunner(0.5),
+        http=http,
+        redis_client=redis,
+    )
+    # Test seam: fire the heartbeat thread fast enough to renew repeatedly
+    # inside a 0.5s job (production interval is 30s).
+    monkeypatch.setattr(worker, "_heartbeat_interval", 0.05)
+
+    job = {
+        "job_id": "j1",
+        "type": "convert",
+        "package_url": f"file://{package_dir}/",
+        "input_url": f"file://{package_dir}/",
+        "_claim_token": "***",
+    }
+    result = worker.process_job(job)
+
+    assert result["job_id"] == "j1", "the job must run to completion"
+    heartbeats = [
+        c for c in http.calls
+        if c["url"].endswith(f"/workers/{worker.worker_id}/heartbeat")
+        and (c["json"] or {}).get("current_job") == "j1"
+    ]
+    assert len(heartbeats) >= 2, (
+        "the per-job heartbeat must renew the coordinator claim lease "
+        "while process_job runs (#125 item 6); "
+        f"got {len(heartbeats)} coordinator heartbeats during the job"
+    )

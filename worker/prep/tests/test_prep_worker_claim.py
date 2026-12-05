@@ -8,6 +8,7 @@ broad node job reads.
 """
 
 import json
+import time
 
 from worker.prep.worker import PrepWorker
 
@@ -48,6 +49,7 @@ class RecordingRedis:
         self.hdels: list = []
         self.lrems: list = []
         self.deleted: list = []
+        self.sets: list = []
 
     def blmove(self, *args, **kwargs):
         return self.message
@@ -67,6 +69,10 @@ class RecordingRedis:
     def delete(self, name):
         self.deleted.append(name)
         return 1
+
+    def set(self, name, value, ex=None):
+        self.sets.append((name, value, ex))
+        return True
 
 
 class RecordingHttp:
@@ -228,3 +234,43 @@ def test_run_loop_does_not_read_jobs_broadly(monkeypatch):
     gets = [c for c in http.calls if c["method"] == "GET"]
     assert not gets, f"broad node job reads must be gone (#125 item 5): {gets}"
     assert any(c["url"].endswith("/jobs/j1/claim") for c in http.calls)
+
+
+def test_process_job_renews_coordinator_lease_while_processing(monkeypatch):
+    #125 item 6: same contract as the TTS worker — while process_job runs,
+    # the per-job heartbeat thread renews the coordinator claim lease, so a
+    # job outlasting the lease is not reclaimed and /complete is not
+    # rejected stale_claim. The job body is stubbed to run long (the real
+    # body needs the LLM/OCR stack); thread, heartbeat POSTs and stop are
+    # all real.
+    http = RecordingHttp()
+    redis = RecordingRedis()
+    worker = _worker(http, redis)
+    # Test seam: fire the heartbeat thread fast enough to renew repeatedly
+    # inside a 0.5s job (production interval is 30s).
+    monkeypatch.setattr(worker, "_heartbeat_interval", 0.05)
+
+    def _slow_job_body(job, job_id, input_format, input_url):
+        time.sleep(0.5)
+        return {"job_id": job_id}
+
+    monkeypatch.setattr(worker, "_process_job_inner", _slow_job_body)
+
+    result = worker.process_job({
+        "job_id": "j1",
+        "input_format": "pdf",
+        "input_url": "file:///in/book.pdf",
+        "_claim_token": "***",
+    })
+
+    assert result == {"job_id": "j1"}, "the job must run to completion"
+    heartbeats = [
+        c for c in http.calls
+        if c["url"].endswith(f"/workers/{worker.worker_id}/heartbeat")
+        and (c["json"] or {}).get("current_job") == "j1"
+    ]
+    assert len(heartbeats) >= 2, (
+        "the per-job heartbeat must renew the coordinator claim lease "
+        "while process_job runs (#125 item 6); "
+        f"got {len(heartbeats)} coordinator heartbeats during the job"
+    )
