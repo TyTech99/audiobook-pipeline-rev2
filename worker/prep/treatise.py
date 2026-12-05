@@ -15,7 +15,6 @@ How it works:
 from difflib import SequenceMatcher
 import re
 
-from worker.prep.bookio_old import title_case as _title_case
 from worker.prep import pageparts
 from worker.prep import structure
 
