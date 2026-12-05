@@ -505,6 +505,26 @@ def test_standalone_invites_a_local_node_and_checks_its_key():
     assert patched_body["working_hours"] == {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"}
 
 
+def test_standalone_fails_fast_before_installing_coordinator_without_llm():
+    host = MemoryHost(gpu=False)
+    api = FakeApi()
+    state = coordinator_state()
+    state.update({
+        "node_id": "local",
+        "queues": ["prep"],
+        "probe_image": "audiobook-probe:dev",
+    })
+    messages = []
+    result = install_standalone(host, state, api, messages)
+    assert result["code"] == EXIT_PRECONDITION
+    assert result["changed"] is False
+    assert any("llm.base_url" in line for line in messages)
+    # Fail-fast: nothing was installed, coordinator half included.
+    assert host.read(linux_paths()["coordinator_env"]) is None
+    assert "audiobook-coordinator.service" not in host.units
+    assert ("health", "http://127.0.0.1:8000/api/v1") not in api.calls
+
+
 def test_node_install_writes_llm_into_config_yaml():
     host = MemoryHost(ips=["10.0.0.5"])
     state = node_state(

@@ -583,6 +583,13 @@ def _wait_for_coordinator(api, url: str, timeout: int = 120, interval: int = 2) 
 
 
 def install_standalone(host, state: dict, api, messages: list[str], force: bool = False) -> dict:
+    # Fail fast before the coordinator half is touched: same resolution the
+    # node step uses, so a rerun can never disagree with it.
+    try:
+        resolve_llm_config(state, _existing_llm_block(host, linux_paths()["node_prefix"]))
+    except PolicyError as exc:
+        messages.append(str(exc))
+        return {"code": EXIT_PRECONDITION, "changed": False}
     coordinator_state = dict(state)
     coordinator_state.setdefault("api_url", "http://127.0.0.1:8000/api/v1")
     coordinator_state.setdefault("redis_bind", "127.0.0.1")
