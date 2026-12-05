@@ -60,9 +60,12 @@ redis:
   port: 6379
   password: ""
 
-# OpenAI-compatible LLM interface. Optional at install: seeds
-# config/supervisor.yaml + worker-*.yaml on the node. Edit those YAML files
-# after install to change the endpoint without re-running invite.
+# OpenAI-compatible LLM interface. Required at install: seeds
+# config/supervisor.yaml + worker-*.yaml on the node; install fails fast when
+# no base_url is declared (in this file or an existing install's YAML). The
+# base_url below is an example, not canonical — declare your own endpoint.
+# Edit those YAML files after install to change the endpoint without
+# re-running invite.
 llm:
   base_url: "http://10.0.0.5:8080/v1"
   api_key: ""
