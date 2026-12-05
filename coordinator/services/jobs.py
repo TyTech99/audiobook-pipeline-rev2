@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+from datetime import timedelta
 from uuid import uuid4
 
 import redis
@@ -14,6 +16,8 @@ import os
 from coordinator.clock import iso, utcnow
 from coordinator.config import Settings
 from coordinator.errors import ApiError
+from coordinator.services.nodes import _load as _load_node
+from coordinator.services.rules import WORKER_FOR_QUEUE, hash_key
 
 
 def _storage_root() -> str:
@@ -245,6 +249,78 @@ def list_jobs(conn: Connection, status: str | None, limit: int, offset: int, cus
         args + [limit, offset],
     ).fetchall()
     return {"jobs": [_public(row) for row in rows], "total": int(total_row["n"]), "limit": limit, "offset": offset}
+
+
+def claim_job(conn: Connection, job_id, body: dict, node_id: str, settings: Settings) -> dict:
+    """#125 P1: bind a job to its claiming worker with a durable leased claim.
+
+    Called by a worker right after its blmove. Issues a one-time claim token
+    (only its SHA-256 hash is persisted) and returns the authoritative job
+    row with the lease expiry. Re-claiming overwrites the row, which is how
+    a reclaimed job rejects the old claimant's token.
+    """
+    row = _load_job(conn, job_id)
+    node_row = _load_node(conn, node_id, settings)
+    if node_row["state"] != "commissioned":
+        raise ApiError(409, "invalid_state", "node is not commissioned", {"state": node_row["state"]})
+    worker = conn.execute(
+        "SELECT * FROM workers WHERE worker_id = %s", (body.get("worker_id"),)
+    ).fetchone()
+    if worker is None:
+        raise ApiError(404, "worker_not_found", "worker is not registered")
+    if worker["node_id"] != node_id:
+        raise ApiError(403, "forbidden", "worker belongs to another node")
+    # Job type and queue name share the same domain ("prep"/"convert").
+    queue = row["type"]
+    if worker["worker_type"] != WORKER_FOR_QUEUE[queue]:
+        raise ApiError(403, "forbidden", "worker type does not match this job")
+    if queue not in (node_row["allowed_queues"] or []):
+        raise ApiError(403, "forbidden", "queue is not allowed for this node")
+    if row["status"] != "submitted":
+        raise ApiError(409, "invalid_state", "job is not claimable", {"status": row["status"]})
+    existing = conn.execute(
+        "SELECT lease_expires_at FROM job_claims WHERE job_id = %s", (job_id,)
+    ).fetchone()
+    if existing is not None and existing["lease_expires_at"] > utcnow():
+        raise ApiError(409, "claim_held", "job is already claimed", {"lease_expires_at": iso(existing["lease_expires_at"])})
+    token = secrets.token_hex(32)
+    now = utcnow()
+    lease = now + timedelta(seconds=settings.claim_lease_seconds)
+    attempt = int(row["retry_count"] or 0) + 1
+    conn.execute(
+        """
+        INSERT INTO job_claims (
+            job_id, node_id, worker_id, worker_type, token_hash,
+            attempt, lease_expires_at, claimed_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (job_id) DO UPDATE SET
+            node_id = EXCLUDED.node_id,
+            worker_id = EXCLUDED.worker_id,
+            worker_type = EXCLUDED.worker_type,
+            token_hash = EXCLUDED.token_hash,
+            attempt = EXCLUDED.attempt,
+            lease_expires_at = EXCLUDED.lease_expires_at,
+            claimed_at = EXCLUDED.claimed_at,
+            renewed_at = NULL
+        """,
+        (
+            job_id,
+            node_id,
+            worker["worker_id"],
+            worker["worker_type"],
+            hash_key(token),
+            attempt,
+            lease,
+            now,
+        ),
+    )
+    return {
+        "job": _public(row),
+        "claim_token": token,
+        "attempt": attempt,
+        "lease_expires_at": iso(lease),
+    }
 
 
 def report_progress(conn: Connection, job_id, body: dict, node_id: str | None) -> dict:

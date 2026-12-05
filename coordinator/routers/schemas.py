@@ -80,6 +80,10 @@ class JobStartIn(BaseModel):
     stage: str = "prep"
 
 
+class JobClaimIn(BaseModel):
+    worker_id: str
+
+
 class JobCompleteIn(BaseModel):
     package_url: str | None = None
     output_url: str | None = None

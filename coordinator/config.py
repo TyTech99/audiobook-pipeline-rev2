@@ -36,6 +36,8 @@ class Settings:
     heartbeat_timeout_seconds: int = 120
     probe_timeout_seconds: int = 90
     drain_grace_seconds: int = 3600
+    # #125: how long a claim lease stays valid without renewal.
+    claim_lease_seconds: int = 120
     raw: dict = field(default_factory=dict)
 
     def redis_url(self) -> str:
@@ -52,6 +54,7 @@ def load_settings(path: str | Path) -> Settings:
     s3 = data.get("s3") or {}
     auth = data.get("auth") or {}
     worker = data.get("worker") or {}
+    job_cfg = data.get("job") or {}
     keys = [key for key in auth.get("operator_api_keys") or [] if key]
     if not keys:
         raise SystemExit("coordinator config has no operator API key")
@@ -79,5 +82,6 @@ def load_settings(path: str | Path) -> Settings:
         log_level=str((data.get("logging") or {}).get("level") or "INFO"),
         heartbeat_timeout_seconds=int(worker.get("heartbeat_timeout_seconds") or 120),
         probe_timeout_seconds=int(worker.get("probe_timeout_seconds") or 90),
+        claim_lease_seconds=int(job_cfg.get("claim_lease_seconds") or 120),
         raw=data,
     )

@@ -7,7 +7,7 @@ from psycopg import Connection
 
 from coordinator.auth import Principal, get_conn, get_principal, require_operator
 from coordinator.errors import ApiError
-from coordinator.routers.schemas import JobCompleteIn, JobProgressIn, JobStartIn, JobSubmitIn
+from coordinator.routers.schemas import JobClaimIn, JobCompleteIn, JobProgressIn, JobStartIn, JobSubmitIn
 from coordinator.services import jobs as job_service
 
 router = APIRouter()
@@ -79,6 +79,23 @@ def get_job(
     conn: Connection = Depends(get_conn),
 ):
     return job_service.get_job(conn, job_id)
+
+
+@router.post("/{job_id}/claim")
+def claim_job(
+    job_id: UUID,
+    body: JobClaimIn,
+    request: Request,
+    principal: Principal = Depends(_node_principal),
+    conn: Connection = Depends(get_conn),
+):
+    """#125: bind the job to the claiming worker; returns the authoritative job row."""
+    node_id = principal.node_id
+    if not node_id:
+        raise ApiError(401, "unauthorized", "node key required")
+    return job_service.claim_job(
+        conn, job_id, body.model_dump(), node_id, request.app.state.settings
+    )
 
 
 @router.post("/{job_id}/progress")
