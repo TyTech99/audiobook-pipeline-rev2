@@ -545,6 +545,21 @@ def test_node_install_fails_fast_without_declared_llm_base_url():
     assert host.units == {}
 
 
+def test_node_install_keeps_existing_yaml_llm_when_state_omits_it():
+    host = MemoryHost(ips=["10.0.0.5"])
+    install_node(host, node_state(), FakeApi(), [])
+    prefix = linux_paths()["node_prefix"]
+    # The operator moved the endpoint by editing the installed YAML; a rerun
+    # install whose state file has no llm block must honor that, not fail.
+    host.write(prefix + "/config/supervisor.yaml", "llm:\n  base_url: http://127.0.0.1:8082/v1\n")
+    result = install_node(host, node_state(llm={}), FakeApi(), [])
+    assert result["code"] == EXIT_OK
+    env = parse_env(host.read(linux_paths()["node_env"]))
+    assert env["LLM_BASE_URL"] == "http://127.0.0.1:8082/v1"
+    supervisor = yaml.safe_load(host.read(prefix + "/config/supervisor.yaml"))
+    assert supervisor["llm"]["base_url"] == "http://127.0.0.1:8082/v1"
+
+
 def test_residue_packages_are_docker_and_the_toolkit():
     assert coordinator_packages({}) == ["docker-ce"]
     assert coordinator_packages({"tls": {"mode": "acme"}}) == ["docker-ce"]

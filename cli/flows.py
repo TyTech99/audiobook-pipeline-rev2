@@ -166,6 +166,23 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
     return out
 
 
+def _existing_llm_block(host, prefix: str) -> dict:
+    """The llm block from an installed config/supervisor.yaml, if any.
+
+    Re-running node install without an `llm:` block in state must keep the
+    endpoint the operator declared by editing the installed YAML.
+    """
+    text = host.read(prefix + "/config/supervisor.yaml")
+    if not isinstance(text, str):
+        return {}
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {}
+    llm = data.get("llm") if isinstance(data, dict) else None
+    return llm if isinstance(llm, dict) else {}
+
+
 def apply_llm_to_config_yaml(text: str, llm: dict, *, include_required: bool = False) -> str:
     """Replace or insert the top-level `llm:` mapping in a config YAML document."""
     data = yaml.safe_load(text) or {}
@@ -314,7 +331,7 @@ def install_node(host, state: dict, api, messages: list[str], force: bool = Fals
             return {"code": EXIT_PRECONDITION, "changed": False}
     paths = windows_paths() if windows else linux_paths()
     try:
-        llm = resolve_llm_config(state)
+        llm = resolve_llm_config(state, _existing_llm_block(host, paths["node_prefix"]))
     except PolicyError as exc:
         messages.append(str(exc))
         return {"code": EXIT_PRECONDITION, "changed": False}
@@ -693,7 +710,7 @@ def _install_supervisor_files(host, prefix: str, state: dict | None = None) -> N
     host.write(prefix + "/record-hardware.sh", RECORD_HARDWARE)
     _copy_tree(host, root / "supervisor", prefix + "/supervisor")
     _copy_tree(host, root / "worker", prefix + "/worker")
-    llm = resolve_llm_config(state)
+    llm = resolve_llm_config(state, _existing_llm_block(host, prefix))
     coordinator_url = (state or {}).get("coordinator_url") or ""
     redis_cfg = (state or {}).get("redis") or {}
     if isinstance(redis_cfg, str):
