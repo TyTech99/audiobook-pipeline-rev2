@@ -75,9 +75,11 @@ def list_jobs(
 @router.get("/{job_id}")
 def get_job(
     job_id: UUID,
-    _: Principal = Depends(get_principal),
+    _: Principal = Depends(require_operator),
     conn: Connection = Depends(get_conn),
 ):
+    # #125 item 5: broad node job reads removed — the claim endpoint returns
+    # the authoritative job row to the claiming node.
     return job_service.get_job(conn, job_id)
 
 
@@ -105,7 +107,7 @@ def report_progress(
     principal: Principal = Depends(_node_principal),
     conn: Connection = Depends(get_conn),
 ):
-    return job_service.report_progress(conn, job_id, body.model_dump(), principal.node_id)
+    return job_service.report_progress(conn, job_id, body.model_dump(), principal)
 
 
 @router.post("/{job_id}/start")
@@ -115,7 +117,7 @@ def start_job(
     principal: Principal = Depends(_node_principal),
     conn: Connection = Depends(get_conn),
 ):
-    return job_service.mark_in_progress(conn, job_id, body.worker_id, body.stage)
+    return job_service.mark_in_progress(conn, job_id, body.model_dump(), principal)
 
 
 def _any_principal(principal: Principal = Depends(get_principal)) -> Principal:
@@ -126,12 +128,10 @@ def _any_principal(principal: Principal = Depends(get_principal)) -> Principal:
 def complete_job(
     job_id: UUID,
     body: JobCompleteIn,
-    request: Request,
     principal: Principal = Depends(_any_principal),
     conn: Connection = Depends(get_conn),
 ):
-    worker_id = principal.node_id or "operator"
-    return job_service.complete_job(conn, job_id, body.model_dump(), worker_id, request.app.state.redis)
+    return job_service.complete_job(conn, job_id, body.model_dump(), principal)
 
 
 @router.post("/{job_id}/fail")
@@ -142,9 +142,8 @@ def fail_job(
     principal: Principal = Depends(_any_principal),
     conn: Connection = Depends(get_conn),
 ):
-    worker_id = principal.node_id or "operator"
     return job_service.fail_job(
-        conn, job_id, body.model_dump(), worker_id, request.app.state.redis, request.app.state.settings
+        conn, job_id, body.model_dump(), principal, request.app.state.redis, request.app.state.settings
     )
 
 

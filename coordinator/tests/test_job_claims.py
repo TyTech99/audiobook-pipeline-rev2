@@ -252,3 +252,190 @@ def test_reclaim_after_lease_expiry_overwrites_claim(app, sql):
     rows = sql("SELECT * FROM job_claims WHERE job_id = %s", (job_id,))
     assert len(rows) == 1
     assert str(rows[0]["worker_id"]) == worker_b["worker_id"]
+
+
+def _setup_claimed_prep(app, node_id="bound-node"):
+    invited = _invite(app, node_id, queues=("prep",))
+    key = invited["node_api_key"]
+    _register_node(app, node_id, key, queues=("prep",))
+    worker = _register_worker(app, node_id, key, "prep")
+    job_id = _submit_job(app, "prep")
+    response = _claim(app, key, job_id, worker["worker_id"])
+    assert response.status_code == 200, response.text
+    return {
+        "key": key,
+        "worker": worker,
+        "job_id": job_id,
+        "token": response.json()["claim_token"],
+    }
+
+
+def _node_headers(key):
+    return {"Authorization": f"Bearer {key}"}
+
+
+def test_complete_without_token_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "claim_required"
+
+
+def test_complete_with_invalid_token_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={"claim_token": "not-the-token"},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "stale_claim"
+
+
+def test_complete_with_expired_lease_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    sql(
+        "UPDATE job_claims SET lease_expires_at = now() - interval '1 second' WHERE job_id = %s",
+        (s["job_id"],),
+    )
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={"claim_token": s["token"]},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "stale_claim"
+
+
+def test_complete_by_other_node_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    other = _invite(app, "other-node", queues=("prep",))
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(other["node_api_key"]),
+        json={"claim_token": s["token"]},
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_complete_with_valid_token_succeeds(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "prep_complete"
+    rows = sql("SELECT prep FROM jobs WHERE job_id = %s", (s["job_id"],))
+    assert rows[0]["prep"]["worker_id"] == s["worker"]["worker_id"]
+
+
+def test_fail_without_token_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/fail",
+        headers=_node_headers(s["key"]),
+        json={"error": "boom"},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "claim_required"
+
+
+def test_fail_with_valid_token_requeues(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/fail",
+        headers=_node_headers(s["key"]),
+        json={"error": "boom", "claim_token": s["token"]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "submitted"
+    assert response.json()["retry_count"] == 1
+
+
+def test_operator_complete_override_preserved(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=OP,
+        json={"package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "prep_complete"
+
+
+def _start_job(app, s, worker_id=None, token=None):
+    return app.post(
+        f"/api/v1/jobs/{s['job_id']}/start",
+        headers=_node_headers(s["key"]),
+        json={
+            "worker_id": worker_id or s["worker"]["worker_id"],
+            "stage": "prep",
+            "claim_token": token,
+        },
+    )
+
+
+def test_start_without_token_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    response = _start_job(app, s)
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "claim_required"
+
+
+def test_start_with_wrong_worker_id_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    other_worker = _register_worker(app, "bound-node", s["key"], "prep")
+    response = _start_job(app, s, worker_id=other_worker["worker_id"], token=s["token"])
+    assert response.status_code == 403, response.text
+
+
+def test_start_with_valid_claim_marks_in_progress(app, sql):
+    s = _setup_claimed_prep(app)
+    response = _start_job(app, s, token=s["token"])
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "ok"
+    rows = sql("SELECT status FROM jobs WHERE job_id = %s", (s["job_id"],))
+    assert rows[0]["status"] == "in_progress"
+
+
+def test_progress_without_token_rejected(app, sql):
+    s = _setup_claimed_prep(app)
+    started = _start_job(app, s, token=s["token"])
+    assert started.status_code == 200, started.text
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/progress",
+        headers=_node_headers(s["key"]),
+        json={"stage": "running", "percent": 50},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "claim_required"
+
+
+def test_progress_with_valid_token_succeeds(app, sql):
+    s = _setup_claimed_prep(app)
+    started = _start_job(app, s, token=s["token"])
+    assert started.status_code == 200, started.text
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/progress",
+        headers=_node_headers(s["key"]),
+        json={"stage": "running", "percent": 50, "claim_token": s["token"]},
+    )
+    assert response.status_code == 200, response.text
+    rows = sql("SELECT progress FROM jobs WHERE job_id = %s", (s["job_id"],))
+    assert rows[0]["progress"]["percent"] == 50
+    assert "claim_token" not in rows[0]["progress"]
+
+
+def test_node_cannot_read_job(app, sql):
+    s = _setup_claimed_prep(app)
+    response = app.get(f"/api/v1/jobs/{s['job_id']}", headers=_node_headers(s["key"]))
+    assert response.status_code == 401, response.text
