@@ -59,6 +59,9 @@ class PrepWorker:
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
         self._heartbeat_interval = int(settings.get("heartbeat_interval_seconds", 30))
+        # #125 P5: the coordinator-issued claim token for the job currently
+        # being processed; /start and /progress carry it.
+        self._active_claim_token: str | None = None
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
@@ -139,7 +142,11 @@ class PrepWorker:
         response = self.http.post(
             f"{self.coordinator_url}/jobs/{job_id}/start",
             headers=self._headers(),
-            json={"worker_id": self.worker_id, "stage": "prep"},
+            json={
+                "worker_id": self.worker_id,
+                "stage": "prep",
+                "claim_token": self._active_claim_token,
+            },
         )
         response.raise_for_status()
 
@@ -148,7 +155,8 @@ class PrepWorker:
             response = self.http.post(
                 f"{self.coordinator_url}/jobs/{job_id}/progress",
                 headers=self._headers(),
-                json=progress,
+                # #125 P5: carry the coordinator-issued claim token.
+                json={**progress, "claim_token": self._active_claim_token},
             )
             response.raise_for_status()
         except Exception as e:
@@ -164,8 +172,25 @@ class PrepWorker:
             return None
         job = json.loads(result)
         job_id = job.get("job_id")
-        # Generate claim token and record claim for the reaper
-        claim_token = str(uuid.uuid4())
+        # #125 P5 (COS ruling 2026-12-05): claim with the coordinator. It
+        # issues the token and returns the authoritative job row (#125 item
+        # 5 — no broad node read needed). The Redis job:claims hset stays:
+        # the reaper's liveness contract reads it.
+        response = self.http.post(
+            f"{self.coordinator_url}/jobs/{job_id}/claim",
+            headers=self._headers(),
+            json={"worker_id": self.worker_id},
+        )
+        if response.status_code == 409:
+            # Refused (terminal job, lease held elsewhere, ...): ack the
+            # popped copy so the run loop does not spin on it.
+            logger.warning("Claim refused for job %s: %s", job_id, response.text)
+            self.ack_job(job)
+            return None
+        response.raise_for_status()
+        claimed = response.json()
+        job.update(claimed.get("job") or {})
+        claim_token = claimed["claim_token"]
         job["_claim_token"] = claim_token
         self.redis.hset("job:claims", job_id, f"{time.time()}:{claim_token}")
         return job
@@ -189,10 +214,14 @@ class PrepWorker:
 
         logger.info("Processing job %s (%s)", job_id, input_format)
         self._start_job_heartbeat(job_id)
+        # #125 P5: /start and /progress carry the coordinator-issued claim
+        # token obtained in claim_job.
+        self._active_claim_token = job.get("_claim_token")
         try:
             return self._process_job_inner(job, job_id, input_format, input_url)
         finally:
             self._stop_job_heartbeat()
+            self._active_claim_token = None
 
     def _process_job_inner(self, job: dict, job_id: str, input_format: str, input_url: str) -> dict:
         self.check_cancelled(job_id)
@@ -604,22 +633,10 @@ class PrepWorker:
             jobs_processed += 1
             try:
                 job_id = job["job_id"]
-                # Check if job is already complete (idempotency for at-least-once delivery)
-                try:
-                    response = self.http.get(
-                        f"{self.coordinator_url}/jobs/{job_id}",
-                        headers=self._headers(),
-                        timeout=10,
-                    )
-                    response.raise_for_status()
-                    job_data = response.json()
-                    if job_data["status"] in ("prep_complete", "complete", "cancelled"):
-                        logger.info("Job %s already %s, skipping", job_id, job_data["status"])
-                        self.ack_job(job)
-                        continue
-                    job = job_data
-                except Exception as e:
-                    logger.warning("Could not check job status: %s", e)
+                # #125 item 5: no broad node job read. The claim response
+                # (claim_job) carries the authoritative job row, and a job
+                # that is no longer claimable never reaches here: claim_job
+                # acks the popped copy and returns None on a 409.
                 self.heartbeat(job_id)
                 self.process_job(job)
                 self.ack_job(job)

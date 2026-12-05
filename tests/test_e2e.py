@@ -1,13 +1,16 @@
-"""End-to-end test: coordinator + Redis + prep worker.
+"""End-to-end tests: coordinator + Redis + workers, through the node claim flow.
 
-Boots the coordinator with real Redis, submits a prep job, runs the prep worker,
-and asserts the job reaches prep_complete with a valid page ledger.
+Boots the coordinator with real Redis and real Postgres, submits jobs, runs
+the workers against the live coordinator (ASGI transport), and asserts the
+jobs complete via the coordinator-issued claim token (#125). No operator-key
+shortcut on the worker side.
 """
 
 import io
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 
 import fitz
@@ -20,10 +23,12 @@ from worker.prep.worker import PrepWorker
 
 DSN = os.environ.get(
     "DATABASE_URL",
-    "postgresql://audiobook:audiobook@127.0.0.1:5432/audiobook_test",
+    "postgresql://audiobook:***@127.0.0.1:5432/audiobook_test",
 )
 
 OP = {"Authorization": "Bearer operator-secret"}
+
+HOURS = {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"}
 
 
 def _make_pdf() -> bytes:
@@ -56,6 +61,13 @@ def e2e_app():
     except Exception:
         pytest.skip("DATABASE_URL is not reachable")
 
+    # #125 P4/P5: the coordinator's artifact-prefix check and the workers'
+    # storage writes must agree on the storage root. Point STORAGE_ROOT at a
+    # module-scoped temp dir for the whole e2e module.
+    storage_dir = tempfile.mkdtemp(prefix="audiobook-e2e-storage-")
+    old_root = os.environ.get("STORAGE_ROOT")
+    os.environ["STORAGE_ROOT"] = storage_dir
+
     settings = Settings(
         coordinator_id="coord-e2e",
         operator_api_keys=["operator-secret"],
@@ -69,8 +81,16 @@ def e2e_app():
         probe_timeout_seconds=90,
     )
     application = create_app(settings)
-    with TestClient(application) as client:
-        yield client
+    application.state.e2e_storage_dir = storage_dir
+    try:
+        with TestClient(application) as client:
+            yield client
+    finally:
+        if old_root is None:
+            os.environ.pop("STORAGE_ROOT", None)
+        else:
+            os.environ["STORAGE_ROOT"] = old_root
+        shutil.rmtree(storage_dir, ignore_errors=True)
 
 
 @pytest.fixture
@@ -82,6 +102,33 @@ def clean_e2e(e2e_app):
         conn.commit()
     redis_client.flushdb()
     yield
+
+
+def _invite_node(e2e_app, node_id, queues, gpu=None):
+    """Invite a node, then commission it (hardware declaration)."""
+    invited = e2e_app.post(
+        "/api/v1/nodes",
+        headers=OP,
+        json={
+            "node_id": node_id,
+            "display_name": node_id,
+            "allowed_queues": list(queues),
+            "working_hours": HOURS,
+        },
+    )
+    assert invited.status_code == 201, invited.text
+    node_key = invited.json()["node_api_key"]
+    registered = e2e_app.post(
+        f"/api/v1/nodes/{node_id}/register",
+        headers={"Authorization": f"Bearer {node_key}"},
+        json={
+            "queues": list(queues),
+            "hardware": {"cpu": 4, "ram_gb": 16, "gpu": gpu},
+            "working_hours": HOURS,
+        },
+    )
+    assert registered.status_code == 200, registered.text
+    return node_key
 
 
 def test_e2e_prep_job(e2e_app, clean_e2e, tmp_path):
@@ -109,80 +156,40 @@ def test_e2e_prep_job(e2e_app, clean_e2e, tmp_path):
     redis_client = e2e_app.app.state.redis
     assert redis_client.llen("prep:pending") == 1
 
-    output_dir = tmp_path / "output"
-    output_dir.mkdir()
+    # #125 P5: the roundtrip runs through the node claim flow — real node
+    # key, real worker registration, coordinator-issued token on /start,
+    # /progress and /complete. No operator-key shortcut.
+    node_key = _invite_node(e2e_app, "e2e-prep-node", ["prep"])
 
-    class FakeHttp:
-        def __init__(self, base_url):
-            self.base_url = base_url
-            self.calls = []
-
-        def post(self, url, headers=None, json=None, timeout=None):
-            self.calls.append({"url": url, "json": json})
-            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
-
-        def delete(self, url, headers=None):
-            self.calls.append({"url": url})
-            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
-
-        def get(self, url, headers=None, timeout=None):
-            return type("R", (), {
-                "status_code": 200,
-                "content": b"",
-                "raise_for_status": lambda self=None: None,
-                "json": lambda self=None: {"status": "submitted"},
-            })()
-
+    storage_dir = e2e_app.app.state.e2e_storage_dir
     worker_settings = {
-        "node_id": "e2e-node",
+        "node_id": "e2e-prep-node",
         "coordinator_url": "http://localhost:8000/api/v1",
-        "api_key": "node-key",
+        "api_key": node_key,
         "redis_host": "127.0.0.1",
         "redis_port": 6379,
         "redis_password": os.environ.get("REDIS_PASSWORD", "audiobook-test"),
         "redis_db": 0,
-        "output_prefix": str(output_dir) + "/",
+        "storage_root": storage_dir,
         # Offline e2e does not reach a live model; require=false skips analysis.
         "llm": {"base_url": "", "required": False},
     }
 
-    http = FakeHttp("http://localhost:8000/api/v1")
-    worker = PrepWorker(worker_settings, http=http, redis_client=redis_client)
+    # The TestClient doubles as the worker's HTTP client: the worker talks to
+    # the real coordinator through the ASGI transport.
+    worker = PrepWorker(worker_settings, http=e2e_app, redis_client=redis_client)
+    worker.register()
 
     job = worker.claim_job(timeout=5)
     assert job is not None
     assert job["job_id"] == job_id
+    # #125 item 5: the claim response carried the authoritative job row
+    assert job["metadata"]["title"] == "E2E Test Book"
 
     package = worker.process_job(job)
 
-    response = e2e_app.post(
-        f"/api/v1/jobs/{job_id}/complete",
-        headers={"Authorization": "Bearer operator-secret"},
-        json={
-            "package_url": str(output_dir) + "/",
-            "total_pages": 2,
-            "kept_pages": 2,
-            "skipped_pages": 0,
-        },
-    )
-    if response.status_code == 409:
-        e2e_app.post(
-            f"/api/v1/jobs/{job_id}/progress",
-            headers={"Authorization": "Bearer operator-secret"},
-            json={"stage": "prep", "percent": 100},
-        )
-        response = e2e_app.post(
-            f"/api/v1/jobs/{job_id}/complete",
-            headers={"Authorization": "Bearer operator-secret"},
-            json={
-                "package_url": str(output_dir) + "/",
-                "total_pages": 2,
-                "kept_pages": 2,
-                "skipped_pages": 0,
-            },
-        )
-    assert response.status_code == 200, response.text
-
+    # The worker's own /complete (carrying the coordinator-issued token)
+    # performed the completion — there is no operator-key call here.
     assert package["manifest"]["validation"]["page_parity"] is True
     assert package["manifest"]["statistics"]["total_pages"] == 2
     assert len(package["page_ledger"]["pages"]) == 2
@@ -197,13 +204,14 @@ def test_e2e_prep_job(e2e_app, clean_e2e, tmp_path):
             ledger_errors.append("Missing section")
     assert ledger_errors == []
 
-    assert (output_dir / "book.epub").exists()
-    assert (output_dir / "script.json").exists()
-    assert (output_dir / "page-ledger.json").exists()
-    assert (output_dir / "metadata.json").exists()
-    assert (output_dir / "manifest.json").exists()
-    assert (output_dir / "cover.jpg").exists()
-    cover_data = (output_dir / "cover.jpg").read_bytes()
+    package_dir = pathlib.Path(storage_dir) / "packages" / job_id
+    assert (package_dir / "book.epub").exists()
+    assert (package_dir / "script.json").exists()
+    assert (package_dir / "page-ledger.json").exists()
+    assert (package_dir / "metadata.json").exists()
+    assert (package_dir / "manifest.json").exists()
+    assert (package_dir / "cover.jpg").exists()
+    cover_data = (package_dir / "cover.jpg").read_bytes()
     assert cover_data[:2] == b"\xff\xd8", "cover.jpg should be a JPEG"
 
     final = e2e_app.get(f"/api/v1/jobs/{job_id}", headers=OP)
@@ -215,8 +223,7 @@ def test_e2e_prep_job(e2e_app, clean_e2e, tmp_path):
 
 
 def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
-    """Submit a convert job, run it with StubRunner, and verify completion."""
-    import json
+    """Submit a convert job, run it with StubRunner through the node claim flow."""
     import struct
 
     # Create a fake prep package directory
@@ -226,20 +233,14 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
     (package_dir / "cover.jpg").write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
     (package_dir / "metadata.json").write_text(json.dumps({"title": "Test", "author": "Test"}))
 
-    # Invite a node so we have a valid node API key for progress/complete calls
-    node_response = e2e_app.post(
-        "/api/v1/nodes",
-        headers=OP,
-        json={
-            "node_id": "e2e-convert-node",
-            "display_name": "E2E Convert Node",
-            "allowed_queues": ["prep", "convert"],
-            "working_hours": {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"},
-        },
+    # Invite + commission a convert node. The convert queue requires a GPU
+    # declaration (effective_queues drops convert without one).
+    node_key = _invite_node(
+        e2e_app,
+        "e2e-convert-node",
+        ["convert"],
+        gpu={"model": "RTX 4090", "vram_gb": 24},
     )
-    assert node_response.status_code == 201, node_response.text
-    node_api_key = node_response.json()["node_api_key"]
-    NODE = {"Authorization": f"Bearer {node_api_key}"}
 
     # Submit convert job
     response = e2e_app.post(
@@ -258,20 +259,11 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
     redis_client = e2e_app.app.state.redis
     assert redis_client.llen("convert:pending") == 1
 
-    # Claim the job. Convert queue messages carry package_url = input_url.
-    message = redis_client.lpop("convert:pending")
-    job = json.loads(message)
-    assert job["job_id"] == job_id
-    assert job["type"] == "convert"
-    assert job["input_url"] == f"file://{package_dir}/"
-    assert job["package_url"] == f"file://{package_dir}/"
-
     # Use StubRunner to simulate TTS
     from worker.tts.worker import RecipeRunner, TTSWorker
 
     class StubRunner(RecipeRunner):
         def run(self, image, input_dir, output_dir, env, models_dir=None):
-            import pathlib
             out = pathlib.Path(output_dir)
             (out / "m4b").mkdir(parents=True, exist_ok=True)
             (out / "mp3").mkdir(parents=True, exist_ok=True)
@@ -286,66 +278,41 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
             (out / "qc-report.json").write_text("{}")
             return 0
 
-    class FakeRedis:
-        def blmove(self, src, dst, timeout=30, src_end=None, dst_end=None):
-            return None
-
-        def hset(self, name, key, value):
-            return 1
-
-        def hdel(self, name, key):
-            return 1
-
-        def lrem(self, name, count, value):
-            return 0
-
-    class FakeHttp:
-        def __init__(self, base_url):
-            self.base_url = base_url
-            self.calls = []
-
-        def post(self, url, headers=None, json=None, timeout=None):
-            self.calls.append({"url": url, "json": json})
-            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
-
-        def delete(self, url, headers=None):
-            self.calls.append({"url": url})
-            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
-
-    output_dir = tmp_path / "audio"
-    output_dir.mkdir()
-
+    storage_dir = e2e_app.app.state.e2e_storage_dir
     worker_settings = {
-        "node_id": "e2e-node",
+        "node_id": "e2e-convert-node",
         "coordinator_url": "http://localhost:8000/api/v1",
-        "api_key": "node-key",
+        "api_key": node_key,
         "redis_host": "127.0.0.1",
         "redis_port": 6379,
         "redis_password": os.environ.get("REDIS_PASSWORD", "audiobook-test"),
         "redis_db": 0,
-        "output_prefix": str(output_dir) + "/",
-        "storage_root": str(output_dir),
+        "storage_root": storage_dir,
         "default_recipe_image": "audiobook-recipe-michael-cosyvoice:local",
     }
 
-    http = FakeHttp("http://localhost:8000/api/v1")
-    worker = TTSWorker(worker_settings, runner=StubRunner(), http=http, redis_client=FakeRedis())
+    # Real Redis: the claim flow pops through blmove like production.
+    worker = TTSWorker(worker_settings, runner=StubRunner(), http=e2e_app, redis_client=redis_client)
+    worker.register()
+
+    # #125 P5: claim through the coordinator (real blmove + POST /claim).
+    job = worker.claim_job(timeout=5)
+    assert job is not None
+    assert job["job_id"] == job_id
+    # Convert queue messages carry package_url = input_url; the claim
+    # response's authoritative row must carry it too (#125 item 5).
+    assert job["type"] == "convert"
+    assert job["input_url"] == f"file://{package_dir}/"
+    assert job["package_url"] == f"file://{package_dir}/"
 
     result = worker.process_job(job)
     assert result["job_id"] == job_id
 
-    # Verify output files
-    assert (output_dir / "m4b" / "audiobook.m4b").exists()
-    assert (output_dir / "mp3" / "chapter-001.mp3").exists()
-
-    # Convert jobs complete from submitted (or converting) with output_url.
-    response = e2e_app.post(
-        f"/api/v1/jobs/{job_id}/complete",
-        headers=NODE,
-        json={"output_url": str(output_dir) + "/"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "complete"
+    # The worker's own /complete (carrying the coordinator-issued token)
+    # performed the completion; output landed under {STORAGE_ROOT}/audio/{job_id}/.
+    audio_dir = pathlib.Path(storage_dir) / "audio" / job_id
+    assert (audio_dir / "m4b" / "audiobook.m4b").exists()
+    assert (audio_dir / "mp3" / "chapter-001.mp3").exists()
 
     final = e2e_app.get(f"/api/v1/jobs/{job_id}", headers=OP)
     assert final.status_code == 200

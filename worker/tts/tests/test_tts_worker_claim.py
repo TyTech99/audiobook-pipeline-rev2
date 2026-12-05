@@ -1,0 +1,215 @@
+"""#125 P5: TTS worker claim-flow unit tests (same ruling as the prep worker).
+
+COS ruling (2026-12-05): the worker keeps the blmove + job:claims hset and
+ADDITIONALLY calls POST /jobs/{id}/claim; the coordinator-issued token is
+threaded through /complete and /fail. #125 item 5: the claim response carries
+the authoritative job row, so the run loop must not do broad node job reads.
+"""
+
+import json
+
+from worker.tts.worker import RecipeRunner, TTSWorker
+
+
+def _response(status: int = 200, body: dict | None = None):
+    body = body if body is not None else {}
+
+    class _Resp:
+        status_code = status
+        text = json.dumps(body)
+
+        def json(self):
+            return body
+
+        def raise_for_status(self):
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}: {body}")
+
+    return _Resp()
+
+
+class StubRunner(RecipeRunner):
+    """Never invoked in claim-flow tests; present for the TTSWorker seam."""
+
+    def run(self, image, input_dir, output_dir, env, models_dir=None):
+        raise AssertionError("runner is not used in claim-flow tests")
+
+
+class RecordingRedis:
+    """One blmove delivery; records hset/hdel/lrem/delete."""
+
+    def __init__(self, message: str | None = None):
+        self.message = message
+        self.hsets: list = []
+        self.hdels: list = []
+        self.lrems: list = []
+        self.deleted: list = []
+
+    def blmove(self, *args, **kwargs):
+        return self.message
+
+    def hset(self, name, key, value):
+        self.hsets.append((name, key, value))
+        return 1
+
+    def hdel(self, name, key):
+        self.hdels.append((name, key))
+        return 1
+
+    def lrem(self, name, count, value):
+        self.lrems.append((name, count, value))
+        return 0
+
+    def delete(self, name):
+        self.deleted.append(name)
+        return 1
+
+
+class RecordingHttp:
+    """Records every call; returns canned responses keyed by URL suffix."""
+
+    def __init__(self, routes: dict | None = None):
+        self.routes = routes or {}
+        self.calls: list = []
+
+    def _route(self, url):
+        for suffix, resp in self.routes.items():
+            if url.endswith(suffix):
+                return resp
+        return _response()
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.calls.append({"method": "POST", "url": url, "json": json})
+        return self._route(url)
+
+    def get(self, url, headers=None, timeout=None):
+        self.calls.append({"method": "GET", "url": url, "json": None})
+        return self._route(url)
+
+    def delete(self, url, headers=None):
+        self.calls.append({"method": "DELETE", "url": url, "json": None})
+        return self._route(url)
+
+
+def _settings(**overrides):
+    settings = {
+        "node_id": "e2e-node",
+        "coordinator_url": "http://coordinator.test/api/v1",
+        "api_key": "***",
+        "redis_host": "localhost",
+        "redis_port": 6379,
+    }
+    settings.update(overrides)
+    return settings
+
+
+def _message(job_id: str = "j1", **extra):
+    msg = {
+        "job_id": job_id,
+        "type": "convert",
+        "input_format": "epub",
+        "package_url": "file:///pkg/",
+        "input_url": "file:///pkg/",
+    }
+    msg.update(extra)
+    return json.dumps(msg)
+
+
+def _claim_body(job_id: str, **job_extra):
+    job = {
+        "job_id": job_id,
+        "type": "convert",
+        "status": "submitted",
+        "input_format": "epub",
+        "package_url": "file:///pkg/",
+        "input_url": "file:///pkg/",
+        "metadata": {},
+        "retry_count": 0,
+    }
+    job.update(job_extra)
+    return {
+        "job": job,
+        "claim_token": "tok-coord",
+        "attempt": 1,
+        "lease_expires_at": "2026-12-05T00:00:00Z",
+    }
+
+
+def _worker(http, redis):
+    return TTSWorker(_settings(), runner=StubRunner(), http=http, redis_client=redis)
+
+
+def test_claim_job_posts_coordinator_claim_and_stores_its_token():
+    redis = RecordingRedis(_message())
+    http = RecordingHttp({"/jobs/j1/claim": _response(200, _claim_body("j1"))})
+    worker = _worker(http, redis)
+
+    job = worker.claim_job()
+
+    assert job is not None
+    claims = [c for c in http.calls if c["url"].endswith("/jobs/j1/claim")]
+    assert len(claims) == 1, "claim_job must call POST /jobs/{id}/claim"
+    assert claims[0]["json"] == {"worker_id": worker.worker_id}
+    # the coordinator-issued token rides /complete and /fail
+    assert job["_claim_token"] == "tok-coord"
+    # the reaper liveness hash keeps the ts:token format, coordinator token
+    assert len(redis.hsets) == 1
+    name, key, value = redis.hsets[0]
+    assert (name, key) == ("job:claims", "j1")
+    assert value.endswith(":tok-coord")
+
+
+def test_claim_job_merges_authoritative_job_from_claim_response():
+    redis = RecordingRedis(_message())
+    http = RecordingHttp({
+        "/jobs/j1/claim": _response(
+            200,
+            _claim_body(
+                "j1",
+                voice_recipe={"engine": "cosyvoice"},
+                performance_style={"pace": "slow"},
+                retry_count=2,
+            ),
+        )
+    })
+    worker = _worker(http, redis)
+
+    job = worker.claim_job()
+
+    assert job is not None
+    # #125 item 5: the claim response is the authoritative job row — the
+    # worker needs no broad read to get DB truth (voice_recipe and
+    # performance_style come from the row, not the queue message)
+    assert job["voice_recipe"] == {"engine": "cosyvoice"}
+    assert job["performance_style"] == {"pace": "slow"}
+    assert job["retry_count"] == 2
+    # queue-message fields the coordinator does not echo survive
+    assert job["package_url"] == "file:///pkg/"
+
+
+def test_claim_job_returns_none_when_coordinator_rejects_claim():
+    redis = RecordingRedis(_message())
+    http = RecordingHttp({
+        "/jobs/j1/claim": _response(
+            409, {"error": {"code": "invalid_state", "detail": "job is not submitted"}}
+        )
+    })
+    worker = _worker(http, redis)
+
+    assert worker.claim_job() is None
+    # the popped job is acked (removed from the processing list) so the run
+    # loop does not spin on a job that cannot be claimed
+    assert redis.lrems, "expected the rejected job to be acked"
+
+
+def test_run_loop_does_not_read_jobs_broadly(monkeypatch):
+    redis = RecordingRedis(_message())
+    http = RecordingHttp({"/jobs/j1/claim": _response(200, _claim_body("j1"))})
+    worker = _worker(http, redis)
+    monkeypatch.setattr(worker, "process_job", lambda job: {"job_id": job["job_id"]})
+
+    worker.run(max_jobs=1)
+
+    gets = [c for c in http.calls if c["method"] == "GET"]
+    assert not gets, f"broad node job reads must be gone (#125 item 5): {gets}"
+    assert any(c["url"].endswith("/jobs/j1/claim") for c in http.calls)
