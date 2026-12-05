@@ -62,6 +62,12 @@ If this machine runs convert jobs, verify the GPU first.
 nvidia-smi
 ```
 
+Install the CLI's Python dependencies first. The installer runs with the system interpreter, and a clean host's system Python has neither package the CLI needs (`httpx` for the coordinator API calls, `PyYAML` for the state file):
+
+```bash
+sudo python3 -m pip install --break-system-packages -r cli/requirements.txt
+```
+
 Install.
 
 ```bash
