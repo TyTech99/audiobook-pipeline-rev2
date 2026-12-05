@@ -3,6 +3,8 @@ from __future__ import annotations
 import secrets
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import yaml
@@ -218,6 +220,21 @@ def apply_endpoints_to_config_yaml(text: str, coordinator_url: str, redis_host: 
     return yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
 
 
+def probe_llm_endpoint(base_url: str, timeout: float = 2.0) -> bool:
+    """True when the endpoint answers at all — any HTTP status counts.
+
+    Reachability is all we probe: 404 or 401 still proves the endpoint is
+    up. Only connection-level failures (refused, timeout, DNS) warn.
+    """
+    try:
+        urllib.request.urlopen(base_url, timeout=timeout)
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
 def render_node_env(state: dict, llm: dict | None = None) -> dict:
     hours = state.get("working_hours") or {}
     redis_cfg = state.get("redis") or {}
@@ -346,6 +363,10 @@ def install_node(host, state: dict, api, messages: list[str], force: bool = Fals
         return {"code": EXIT_OK, "changed": False}
     if same and force:
         messages.append("node unchanged (forced redeploy)")
+    if not probe_llm_endpoint(llm["base_url"]):
+        messages.append(
+            f"warning: LLM endpoint {llm['base_url']} is unreachable; install continues"
+        )
     host.install_packages(packages)
     host.write(env_path, text)
     host.write(paths["node_prefix"] + "/REVISION", _deployed_revision())

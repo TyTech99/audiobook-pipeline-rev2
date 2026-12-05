@@ -1,3 +1,4 @@
+import socket
 import subprocess
 from pathlib import Path
 
@@ -508,7 +509,7 @@ def test_node_install_writes_llm_into_config_yaml():
     host = MemoryHost(ips=["10.0.0.5"])
     state = node_state(
         llm={
-            "base_url": "http://10.0.0.5:8080/v1",
+            "base_url": "http://127.0.0.1:8080/v1",
             "api_key": "secret-llm",
             "model": "local-model",
             "slots": 8,
@@ -521,14 +522,14 @@ def test_node_install_writes_llm_into_config_yaml():
     prep = yaml.safe_load(host.read(prefix + "/config/worker-prep.yaml"))
     tts = yaml.safe_load(host.read(prefix + "/config/worker-tts.yaml"))
     for doc in (supervisor, prep, tts):
-        assert doc["llm"]["base_url"] == "http://10.0.0.5:8080/v1"
+        assert doc["llm"]["base_url"] == "http://127.0.0.1:8080/v1"
         assert doc["llm"]["model"] == "local-model"
         assert doc["llm"]["api_key"] == "secret-llm"
         assert int(doc["llm"]["slots"]) == 8
         assert int(doc["llm"]["timeout_seconds"]) == 90
     assert prep["llm"]["required"] is True
     env = parse_env(host.read(linux_paths()["node_env"]))
-    assert env["LLM_BASE_URL"] == "http://10.0.0.5:8080/v1"
+    assert env["LLM_BASE_URL"] == "http://127.0.0.1:8080/v1"
     assert env["LLM_MODEL"] == "local-model"
     assert env["LLM_SLOTS"] == "8"
 
@@ -558,6 +559,23 @@ def test_node_install_keeps_existing_yaml_llm_when_state_omits_it():
     assert env["LLM_BASE_URL"] == "http://127.0.0.1:8082/v1"
     supervisor = yaml.safe_load(host.read(prefix + "/config/supervisor.yaml"))
     assert supervisor["llm"]["base_url"] == "http://127.0.0.1:8082/v1"
+
+
+def test_node_install_warns_but_proceeds_when_llm_endpoint_unreachable():
+    # A loopback port that is guaranteed closed: the probe refuses instantly.
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    host = MemoryHost(ips=["10.0.0.5"])
+    messages = []
+    state = node_state(llm={"base_url": f"http://127.0.0.1:{port}/v1"})
+    result = install_node(host, state, FakeApi(), messages)
+    assert result["code"] == EXIT_OK
+    assert result["changed"] is True
+    assert any("unreachable" in line for line in messages)
+    # A warning, never a block: the install completed.
+    assert linux_paths()["node_unit"] in host.units
 
 
 def test_residue_packages_are_docker_and_the_toolkit():
