@@ -439,3 +439,105 @@ def test_node_cannot_read_job(app, sql):
     s = _setup_claimed_prep(app)
     response = app.get(f"/api/v1/jobs/{s['job_id']}", headers=_node_headers(s["key"]))
     assert response.status_code == 401, response.text
+
+
+def test_heartbeat_renews_active_claim_lease(app, sql):
+    s = _setup_claimed_prep(app)
+    # Shorten the lease to make renewal observable
+    sql("UPDATE job_claims SET lease_expires_at = now() + interval '10 seconds' WHERE job_id = %s", (s["job_id"],))
+    response = app.post(
+        f"/api/v1/workers/{s['worker']['worker_id']}/heartbeat",
+        headers=_node_headers(s["key"]),
+        json={"status": "running", "current_job": str(s["job_id"])},
+    )
+    assert response.status_code == 200, response.text
+    rows = sql(
+        "SELECT lease_expires_at > now() + interval '60 seconds' AS fresh, renewed_at IS NOT NULL AS renewed FROM job_claims WHERE job_id = %s",
+        (s["job_id"],),
+    )
+    assert rows[0]["fresh"] is True
+    assert rows[0]["renewed"] is True
+
+
+def test_heartbeat_does_not_revive_expired_lease(app, sql):
+    s = _setup_claimed_prep(app)
+    sql(
+        "UPDATE job_claims SET lease_expires_at = now() - interval '10 seconds', renewed_at = NULL WHERE job_id = %s",
+        (s["job_id"],),
+    )
+    app.post(
+        f"/api/v1/workers/{s['worker']['worker_id']}/heartbeat",
+        headers=_node_headers(s["key"]),
+        json={"status": "running", "current_job": str(s["job_id"])},
+    )
+    rows = sql("SELECT lease_expires_at < now() AS still_expired FROM job_claims WHERE job_id = %s", (s["job_id"],))
+    assert rows[0]["still_expired"] is True
+
+
+def test_worker_leaves_mid_job_lease_expires_reaper_requeues_new_claimant_accepted(app, sql):
+    """Acceptance criterion 4: worker leaves mid-job, lease expires, reaper requeues,
+    new claimant accepted, old claimant rejected."""
+    s = _setup_claimed_prep(app)
+    # Worker starts the job
+    started = _start_job(app, s, token=s["token"])
+    assert started.status_code == 200, started.text
+    # Worker dies: lease expires
+    sql("UPDATE job_claims SET lease_expires_at = now() - interval '1 second' WHERE job_id = %s", (s["job_id"],))
+    # Old worker tries to complete with its token: rejected
+    old_complete = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={"package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/", "claim_token": s["token"]},
+    )
+    assert old_complete.status_code == 409, old_complete.text
+    assert old_complete.json()["error"]["code"] == "stale_claim"
+    # Reaper runs: claim rotated, job requeued
+    from coordinator.services.reaper import run_reaper
+    stats = run_reaper(app.app.state.redis, visibility_timeout=60, max_retries=3, pool=app.app.state.pool)
+    assert stats["claims_rotated"] == 1
+    # Stale worker invalidated
+    workers = sql("SELECT status FROM workers WHERE worker_id = %s", (s["worker"]["worker_id"],))
+    assert workers[0]["status"] == "offline"
+    # New worker joins and claims cleanly
+    invited2 = _invite(app, "new-node", queues=("prep",))
+    key2 = invited2["node_api_key"]
+    _register_node(app, "new-node", key2, queues=("prep",))
+    worker2 = _register_worker(app, "new-node", key2, "prep")
+    claim2 = _claim(app, key2, s["job_id"], worker2["worker_id"])
+    assert claim2.status_code == 200, claim2.text
+    token2 = claim2.json()["claim_token"]
+    # New worker completes successfully
+    new_complete = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(key2),
+        json={"package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/", "claim_token": token2},
+    )
+    assert new_complete.status_code == 200, new_complete.text
+    assert new_complete.json()["status"] == "prep_complete"
+
+
+def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql):
+    """Worker lifecycle: joins at any time, claims a fresh job, works it."""
+    job_id = _submit_job(app, "prep")
+    # Worker registers and claims immediately
+    invited = _invite(app, "late-node", queues=("prep",))
+    key = invited["node_api_key"]
+    _register_node(app, "late-node", key, queues=("prep",))
+    worker = _register_worker(app, "late-node", key, "prep")
+    claim = _claim(app, key, job_id, worker["worker_id"])
+    assert claim.status_code == 200, claim.text
+    token = claim.json()["claim_token"]
+    # Works the job
+    started = app.post(
+        f"/api/v1/jobs/{job_id}/start",
+        headers=_node_headers(key),
+        json={"worker_id": worker["worker_id"], "stage": "prep", "claim_token": token},
+    )
+    assert started.status_code == 200, started.text
+    completed = app.post(
+        f"/api/v1/jobs/{job_id}/complete",
+        headers=_node_headers(key),
+        json={"package_url": f"file:///var/lib/audiobook/packages/{job_id}/", "claim_token": token},
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "prep_complete"
