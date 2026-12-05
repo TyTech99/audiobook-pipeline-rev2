@@ -203,6 +203,7 @@ The supervisor passes the environment below on every start, probe or real. It do
 - `S3_*` as on the node
 - `PROBE=1` only for a probe
 - GPU devices and the model mount only for `tts`, and only when the node hardware report includes a GPU
+- `GPU_DEVICE` (from `/etc/audiobook/node.env`), passed through to workers — only TTS uses it: it pins the worker and the recipe containers it starts to specific host GPUs (`all` or unset requests every GPU). See the GPU pinning section of the deploy README.
 
 The container registers with the queues from the node's `effective_queues` for its type, not from a copy of the supervisor YAML baked into the image.
 
