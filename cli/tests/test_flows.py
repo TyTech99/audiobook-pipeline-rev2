@@ -76,6 +76,7 @@ def node_state(**overrides):
         "working_hours": {"enabled": True, "start": "22:00", "end": "08:00", "timezone": "UTC"},
         "redis": {"host": "10.0.0.5", "port": 6379, "password": "redis-secret"},
         "probe_image": "audiobook-probe:dev",
+        "llm": {"base_url": "http://127.0.0.1:8081/v1"},
     }
     base.update(overrides)
     return base
@@ -530,6 +531,18 @@ def test_node_install_writes_llm_into_config_yaml():
     assert env["LLM_BASE_URL"] == "http://10.0.0.5:8080/v1"
     assert env["LLM_MODEL"] == "local-model"
     assert env["LLM_SLOTS"] == "8"
+
+
+def test_node_install_fails_fast_without_declared_llm_base_url():
+    host = MemoryHost(ips=["10.0.0.5"])
+    messages = []
+    result = install_node(host, node_state(llm={}), FakeApi(), messages)
+    assert result["code"] == EXIT_PRECONDITION
+    assert result["changed"] is False
+    assert any("llm.base_url" in line for line in messages)
+    # Refusing before any write: no env file, no prefix files, no unit.
+    assert host.files == {}
+    assert host.units == {}
 
 
 def test_residue_packages_are_docker_and_the_toolkit():

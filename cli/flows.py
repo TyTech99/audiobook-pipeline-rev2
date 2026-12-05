@@ -110,15 +110,16 @@ def render_coordinator_env(state: dict, existing: dict) -> dict:
 def resolve_llm_config(state: dict | None = None, existing: dict | None = None) -> dict:
     """LLM interface settings for config/*.yaml.
 
-    Source order: install state `llm:` block, then any existing YAML llm block,
-    then repo defaults. The live source of truth after install is
-    config/supervisor.yaml (and the matching worker YAML copies).
+    Source order: install state `llm:` block, then any existing YAML llm block.
+    There is no default base_url: when neither declares one this raises
+    PolicyError so node/standalone install fails fast. The live source of
+    truth after install is config/supervisor.yaml (and the matching worker
+    YAML copies).
     """
     state = state or {}
     existing = existing or {}
     from_state = state.get("llm") if isinstance(state.get("llm"), dict) else {}
     defaults = {
-        "base_url": "http://127.0.0.1:8080/v1",
         "api_key": "",
         "model": "local-model",
         "timeout_seconds": 120,
@@ -153,6 +154,12 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
     except (TypeError, ValueError):
         out["slots"] = 0
     out["base_url"] = str(out.get("base_url") or "").strip()
+    if not out["base_url"]:
+        raise PolicyError(
+            "llm.base_url is not declared: declare the inference endpoint in the "
+            "install state file (llm.base_url) or set llm.base_url in "
+            "config/supervisor.yaml; no default is applied"
+        )
     out["api_key"] = str(out.get("api_key") or "")
     out["model"] = str(out.get("model") or "").strip()
     out["required"] = bool(out.get("required", True))
@@ -194,10 +201,10 @@ def apply_endpoints_to_config_yaml(text: str, coordinator_url: str, redis_host: 
     return yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
 
 
-def render_node_env(state: dict) -> dict:
+def render_node_env(state: dict, llm: dict | None = None) -> dict:
     hours = state.get("working_hours") or {}
     redis_cfg = state.get("redis") or {}
-    llm = resolve_llm_config(state)
+    llm = llm if llm is not None else resolve_llm_config(state)
     return {
         "NODE_ID": state.get("node_id") or "local",
         "API_KEY": state.get("node_api_key") or "",
@@ -306,8 +313,13 @@ def install_node(host, state: dict, api, messages: list[str], force: bool = Fals
             messages.append("coordinator_id does not match. Refusing to register.")
             return {"code": EXIT_PRECONDITION, "changed": False}
     paths = windows_paths() if windows else linux_paths()
+    try:
+        llm = resolve_llm_config(state)
+    except PolicyError as exc:
+        messages.append(str(exc))
+        return {"code": EXIT_PRECONDITION, "changed": False}
     env_path = paths["node_env"]
-    text = dump_env(render_node_env(state))
+    text = dump_env(render_node_env(state, llm))
     unit_name = paths.get("node_task") if windows else paths["node_unit"]
     same = host.read(env_path) == text and (
         (windows and unit_name in host.tasks) or (not windows and unit_name in host.units)
