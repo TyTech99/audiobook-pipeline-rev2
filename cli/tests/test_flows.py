@@ -547,7 +547,8 @@ def test_node_install_writes_llm_into_config_yaml():
         assert doc["llm"]["api_key"] == "secret-llm"
         assert int(doc["llm"]["slots"]) == 8
         assert int(doc["llm"]["timeout_seconds"]) == 90
-    assert prep["llm"]["required"] is True
+    # The llm.required flag is dead: never written, never consumed.
+    assert "required" not in prep["llm"]
     env = parse_env(host.read(linux_paths()["node_env"]))
     assert env["LLM_BASE_URL"] == "http://127.0.0.1:8080/v1"
     assert env["LLM_MODEL"] == "local-model"

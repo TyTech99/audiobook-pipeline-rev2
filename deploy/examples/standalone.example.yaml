@@ -1,3 +1,5 @@
+# EXAMPLE REFERENCE ONLY — NOT CANONICAL. Declare your own endpoint during install.
+#
 # State file for `audiobookctl standalone install`.
 # Installs the coordinator and one local node on the same host.
 # The CLI runs coordinator install, then invites the local node,
@@ -28,10 +30,12 @@ s3_endpoint: ""
 # Leave empty to let the CLI generate the operator API key.
 operator_api_key: ""
 
-# OpenAI-compatible LLM interface. Optional at install: when set, audiobookctl
-# writes this block into config/supervisor.yaml, worker-prep.yaml, and
-# worker-tts.yaml under the node prefix. After install, edit those YAML files
-# directly (same keys). base_url examples: http://127.0.0.1:8080/v1
+# OpenAI-compatible LLM interface. Required at install: audiobookctl writes
+# this block into config/supervisor.yaml, worker-prep.yaml, and worker-tts.yaml
+# under the node prefix, and install fails fast when no base_url is declared
+# (in the state file or an existing install's YAML). The base_url below is an
+# example, not canonical — declare your own endpoint. After install, edit
+# those YAML files directly (same keys).
 llm:
   base_url: "http://127.0.0.1:8080/v1"
   api_key: ""

@@ -126,7 +126,6 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
         "model": "local-model",
         "timeout_seconds": 120,
         "slots": 4,
-        "required": True,
     }
     out = dict(defaults)
     out.update({k: v for k, v in existing.items() if v is not None and v != ""})
@@ -164,7 +163,6 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
         )
     out["api_key"] = str(out.get("api_key") or "")
     out["model"] = str(out.get("model") or "").strip()
-    out["required"] = bool(out.get("required", True))
     return out
 
 
@@ -185,7 +183,7 @@ def _existing_llm_block(host, prefix: str) -> dict:
     return llm if isinstance(llm, dict) else {}
 
 
-def apply_llm_to_config_yaml(text: str, llm: dict, *, include_required: bool = False) -> str:
+def apply_llm_to_config_yaml(text: str, llm: dict) -> str:
     """Replace or insert the top-level `llm:` mapping in a config YAML document."""
     data = yaml.safe_load(text) or {}
     block = {
@@ -195,8 +193,6 @@ def apply_llm_to_config_yaml(text: str, llm: dict, *, include_required: bool = F
         "timeout_seconds": int(llm.get("timeout_seconds") or 120),
         "slots": int(llm.get("slots") or 0),
     }
-    if include_required:
-        block["required"] = bool(llm.get("required", True))
     data["llm"] = block
     return yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
 
@@ -753,7 +749,7 @@ def _install_supervisor_files(host, prefix: str, state: dict | None = None) -> N
     host.write(prefix + "/config/supervisor.yaml", apply_llm_to_config_yaml(supervisor_yaml, llm))
     host.write(
         prefix + "/config/worker-prep.yaml",
-        apply_llm_to_config_yaml(prep_yaml, llm, include_required=True),
+        apply_llm_to_config_yaml(prep_yaml, llm),
     )
     host.write(prefix + "/config/worker-tts.yaml", apply_llm_to_config_yaml(tts_yaml, llm))
     _copy_tree(host, root / "recipe", prefix + "/recipe")
