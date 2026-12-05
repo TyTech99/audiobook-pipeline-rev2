@@ -144,6 +144,7 @@ def _update_source_tree(tmp_path: Path) -> Path:
         "worker-prep.Dockerfile",
         "worker-tts.Dockerfile",
         "recipe-michael-cosyvoice.Dockerfile",
+        "recipe-ggardner-indextts.Dockerfile",
         "probe.Dockerfile",
         "build-images.sh",
     ):
