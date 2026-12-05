@@ -173,8 +173,18 @@ def test_probe_client_refuses_wrong_coordinator():
     assert code == 2
 
 
-def test_hardware_without_nvml_has_null_gpu():
+def test_hardware_without_nvml_has_null_gpu(monkeypatch):
+    # #78: hermetic — the result must not depend on whether the test host
+    # happens to have NVML installed (it does on the GPU worker, not on the
+    # coordinator host). Simulate "no NVML" unconditionally: a None entry in
+    # sys.modules makes `import pynvml` raise ImportError. Also clear
+    # HARDWARE_FILE so a recorded hardware file can't bypass the probe.
+    import sys
+
     from supervisor.hardware import detect_hardware
+
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    monkeypatch.delenv("HARDWARE_FILE", raising=False)
 
     info = detect_hardware()
     assert info["gpu"] is None
