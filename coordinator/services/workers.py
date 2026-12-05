@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from uuid import UUID
 
 from psycopg import Connection
@@ -83,6 +84,20 @@ def heartbeat_worker(conn: Connection, worker_id: UUID, body: dict, node_id: str
         WHERE worker_id = %s
         """,
         (now, body.get("current_job"), worker_id),
+    )
+    # #125 P3: a live worker renews the lease on jobs it currently holds.
+    # Only unexpired leases are renewed: once a lease has expired the job may
+    # already have been reclaimed by another worker, and renewing it then
+    # would resurrect the stale claim. Workers may join or leave at any time;
+    # this renewal lets a healthy worker keep its claim across the lease
+    # window without re-claiming.
+    conn.execute(
+        """
+        UPDATE job_claims
+        SET lease_expires_at = %s, renewed_at = %s
+        WHERE worker_id = %s AND lease_expires_at > %s
+        """,
+        (now + timedelta(seconds=settings.claim_lease_seconds), now, worker_id, now),
     )
     if body.get("status") == "probe_ok" and row["probe_id"] is not None:
         conn.execute(

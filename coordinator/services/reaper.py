@@ -236,6 +236,65 @@ def _redis_scan(redis_client, stale_threshold: float, max_retries: int, stats: d
             )
 
 
+def _claim_scan(conn, redis_client, max_retries: int, stats: dict) -> None:
+    """#125 P3: rotate stale claims — an expired lease means the worker died.
+
+    Requeue the job (or dead-letter past max_retries), invalidate the stale
+    worker, and drop the claim row so the next claimant gets a fresh token.
+    Workers may join or leave at any time; this rotation is what makes free
+    join/leave safe: a job whose worker vanished is reclaimed automatically,
+    the old claimant's token is dead, and a new claimant is accepted.
+    """
+    claims = conn.execute(
+        "SELECT * FROM job_claims WHERE lease_expires_at <= %s", (utcnow(),)
+    ).fetchall()
+    for claim in claims:
+        job_id = claim["job_id"]
+        row = _load_row(conn, job_id)
+        if row is None or row["status"] in TERMINAL:
+            # Finished (or vanished) without cleaning up: just drop the claim.
+            conn.execute("DELETE FROM job_claims WHERE job_id = %s", (job_id,))
+            stats["claims_rotated"] += 1
+            continue
+        if row["status"] not in ("in_progress", "converting"):
+            # Already requeued by the Redis scan (or never started): the claim
+            # is stale but the job is back in the pool. Drop the claim and
+            # invalidate the worker without requeueing twice.
+            conn.execute(
+                "UPDATE workers SET status = 'offline', current_job = NULL WHERE worker_id = %s",
+                (claim["worker_id"],),
+            )
+            conn.execute("DELETE FROM job_claims WHERE job_id = %s", (job_id,))
+            stats["claims_rotated"] += 1
+            continue
+        # In flight: clean the Redis processing queue so the Redis scan does
+        # not double-requeue the job this scan is about to requeue.
+        processing = CONVERT_PROCESSING if row["status"] == "converting" else PREP_PROCESSING
+        for raw in redis_client.lrange(processing, 0, -1):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if entry.get("job_id") == str(job_id):
+                redis_client.lrem(processing, 1, raw)
+        redis_client.hdel(CLAIMS_HASH, str(job_id))
+        # Invalidate the stale worker: its claim token is dead once the claim
+        # row is dropped, so it can no longer act on the reclaimed job.
+        conn.execute(
+            "UPDATE workers SET status = 'offline', current_job = NULL WHERE worker_id = %s",
+            (claim["worker_id"],),
+        )
+        logger.warning("Job %s claim lease expired, rotating claim and requeueing", job_id)
+        _resolve(
+            conn, redis_client,
+            row=row, message=_message_from_row(row),
+            error="claim_lease_expired",
+            max_retries=max_retries, stats=stats,
+        )
+        conn.execute("DELETE FROM job_claims WHERE job_id = %s", (job_id,))
+        stats["claims_rotated"] += 1
+
+
 def _db_scan(conn, redis_client, stale_threshold: float, visibility_timeout: int, max_retries: int, stats: dict) -> None:
     """Recover in-flight DB rows that Redis knows nothing about (#34)."""
     cutoff = utcnow() - timedelta(seconds=visibility_timeout)
@@ -253,6 +312,15 @@ def _db_scan(conn, redis_client, stale_threshold: float, visibility_timeout: int
         if claimed_ts is not None and claimed_ts >= stale_threshold:
             # Fresh claim: a live worker owns it (mid-long-operation). The
             # Redis scan polices it by claim age.
+            continue
+
+        active_claim = conn.execute(
+            "SELECT 1 FROM job_claims WHERE job_id = %s AND lease_expires_at > %s",
+            (job_id, utcnow()),
+        ).fetchone()
+        if active_claim is not None:
+            # #125: a durable claim with an unexpired lease owns this job; the
+            # worker renews it through heartbeats, so it is not an orphan.
             continue
 
         processing = CONVERT_PROCESSING if row["status"] == "converting" else PREP_PROCESSING
@@ -295,7 +363,7 @@ def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool
     """
     now = time.time()
     stale_threshold = now - visibility_timeout
-    stats = {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0}
+    stats = {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0, "claims_rotated": 0}
 
     if pool is None:
         _redis_scan(redis_client, stale_threshold, max_retries, stats, conn=None)
@@ -303,6 +371,7 @@ def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool
 
     with pool.connection() as conn:
         _redis_scan(redis_client, stale_threshold, max_retries, stats, conn=conn)
+        _claim_scan(conn, redis_client, max_retries, stats)
         _db_scan(conn, redis_client, stale_threshold, visibility_timeout, max_retries, stats)
         conn.commit()
 

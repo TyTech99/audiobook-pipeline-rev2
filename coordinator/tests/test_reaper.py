@@ -108,7 +108,7 @@ def test_fresh_claim_is_left_to_the_redis_scan(app, sql):
 
     stats = run_reaper(redis_client, visibility_timeout=60, max_retries=3, pool=app.app.state.pool)
 
-    assert stats == {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0}
+    assert stats == {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0, "claims_rotated": 0}
     assert _row(sql, ORPHAN_3)["status"] == "in_progress"
 
 
@@ -118,7 +118,7 @@ def test_in_flight_row_with_recent_progress_is_not_orphaned(app, sql):
 
     stats = run_reaper(redis_client, visibility_timeout=3600, max_retries=3, pool=app.app.state.pool)
 
-    assert stats == {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0}
+    assert stats == {"requeued": 0, "dead_lettered": 0, "purged": 0, "db_orphans_recovered": 0, "claims_rotated": 0}
     assert _row(sql, ORPHAN_4)["status"] == "in_progress"
 
 

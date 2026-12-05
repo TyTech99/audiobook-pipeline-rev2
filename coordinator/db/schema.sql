@@ -66,4 +66,22 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs (status);
 CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs (created_at DESC);
 
+-- #125: durable claim binding a job to the node/worker that claimed it.
+-- One active claim per job; re-claiming overwrites the row, which is how a
+-- reclaimed job rejects the old claimant's token.
+CREATE TABLE IF NOT EXISTS job_claims (
+    job_id uuid PRIMARY KEY REFERENCES jobs (job_id) ON DELETE CASCADE,
+    node_id text NOT NULL REFERENCES nodes (node_id),
+    worker_id uuid NOT NULL,
+    worker_type text NOT NULL,
+    token_hash text NOT NULL,
+    attempt integer NOT NULL,
+    lease_expires_at timestamptz NOT NULL,
+    claimed_at timestamptz NOT NULL DEFAULT now(),
+    renewed_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS job_claims_lease_idx ON job_claims (lease_expires_at);
+
 INSERT INTO schema_version (version) VALUES (1) ON CONFLICT DO NOTHING;
+INSERT INTO schema_version (version) VALUES (2) ON CONFLICT DO NOTHING;

@@ -73,11 +73,17 @@ class JobProgressIn(BaseModel):
     total_segments: int | None = None
     estimated_minutes_remaining: int | None = None
     message: str | None = None
+    claim_token: str | None = None
 
 
 class JobStartIn(BaseModel):
     worker_id: str
     stage: str = "prep"
+    claim_token: str | None = None
+
+
+class JobClaimIn(BaseModel):
+    worker_id: str
 
 
 class JobCompleteIn(BaseModel):

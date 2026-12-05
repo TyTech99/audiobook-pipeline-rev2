@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 NODE_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 QUEUES = ("prep", "convert")
 TYPE_QUEUE = {"prep": "prep", "tts": "convert"}
+# Inverse of TYPE_QUEUE: which worker type a job's queue needs (#125).
+WORKER_FOR_QUEUE = {queue: worker_type for worker_type, queue in TYPE_QUEUE.items()}
 
 
 def hash_key(raw: str) -> str:

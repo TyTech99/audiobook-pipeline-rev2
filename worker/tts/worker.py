@@ -135,7 +135,8 @@ class TTSWorker:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def _start_job_heartbeat(self, job_id: str) -> None:
-        """Start a background thread that updates the worker heartbeat in Redis."""
+        """Start a background thread that updates the worker heartbeat in
+        Redis and renews the coordinator claim lease (#125 item 6)."""
         self._heartbeat_stop.clear()
 
         def _beat():
@@ -148,6 +149,14 @@ class TTSWorker:
                     )
                 except Exception as e:
                     logger.warning("Heartbeat update failed: %s", e)
+                #125 item 6: also renew the coordinator claim lease while
+                # the job runs — heartbeat_worker extends the unexpired
+                # job_claims lease, so a job outlasting claim_lease_seconds
+                # is not reclaimed and /complete is not stale_claim.
+                try:
+                    self.heartbeat(job_id)
+                except Exception as e:
+                    logger.warning("Coordinator heartbeat failed: %s", e)
                 self._heartbeat_stop.wait(self._heartbeat_interval)
 
         self._heartbeat_thread = threading.Thread(target=_beat, daemon=True)
@@ -195,8 +204,25 @@ class TTSWorker:
             return None
         job = json.loads(result)
         job_id = job.get("job_id")
-        # Generate claim token and record claim for the reaper
-        claim_token = str(uuid.uuid4())
+        # #125 P5 (COS ruling 2026-12-05): claim with the coordinator. It
+        # issues the token and returns the authoritative job row (#125 item
+        # 5 — no broad node read needed). The Redis job:claims hset stays:
+        # the reaper's liveness contract reads it.
+        response = self.http.post(
+            f"{self.coordinator_url}/jobs/{job_id}/claim",
+            headers=self._headers(),
+            json={"worker_id": self.worker_id},
+        )
+        if response.status_code == 409:
+            # Refused (terminal job, lease held elsewhere, ...): ack the
+            # popped copy so the run loop does not spin on it.
+            logger.warning("Claim refused for job %s: %s", job_id, response.text)
+            self.ack_job(job)
+            return None
+        response.raise_for_status()
+        claimed = response.json()
+        job.update(claimed.get("job") or {})
+        claim_token = claimed["claim_token"]
         job["_claim_token"] = claim_token
         self.redis.hset("job:claims", job_id, f"{time.time()}:{claim_token}")
         return job
@@ -308,22 +334,10 @@ class TTSWorker:
             jobs_processed += 1
             try:
                 job_id = job["job_id"]
-                # Check if job is already complete (idempotency for at-least-once delivery)
-                try:
-                    response = self.http.get(
-                        f"{self.coordinator_url}/jobs/{job_id}",
-                        headers=self._headers(),
-                        timeout=10,
-                    )
-                    response.raise_for_status()
-                    job_data = response.json()
-                    if job_data["status"] in ("complete", "cancelled"):
-                        logger.info("Job %s already %s, skipping", job_id, job_data["status"])
-                        self.ack_job(job)
-                        continue
-                    job = job_data
-                except Exception as e:
-                    logger.warning("Could not check job status: %s", e)
+                # #125 item 5: no broad node job read. The claim response
+                # (claim_job) carries the authoritative job row, and a job
+                # that is no longer claimable never reaches here: claim_job
+                # acks the popped copy and returns None on a 409.
                 self.heartbeat(job_id)
                 self.process_job(job)
                 self.ack_job(job)

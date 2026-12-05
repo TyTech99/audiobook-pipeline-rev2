@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+from datetime import timedelta
 from uuid import uuid4
 
 import redis
@@ -11,9 +13,12 @@ from psycopg.types.json import Json
 
 import os
 
+from coordinator.auth import Principal
 from coordinator.clock import iso, utcnow
 from coordinator.config import Settings
 from coordinator.errors import ApiError
+from coordinator.services.nodes import _load as _load_node
+from coordinator.services.rules import WORKER_FOR_QUEUE, hash_key, keys_equal
 
 
 def _storage_root() -> str:
@@ -52,6 +57,28 @@ def _artifact_dir(row: dict) -> str | None:
     if not os.path.isabs(url):
         return None
     return url.rstrip("/") + "/"
+
+
+def _artifact_within_job_prefix(url: str | None, subdir: str, job_id) -> bool:
+    """#125 P4: a completion artifact must live under the job's expected prefix.
+
+    Until #124 lands, a node may only point a completion at
+    {STORAGE_ROOT}/{subdir}/{job_id}/. Accepts the bare absolute paths workers
+    report and the file:// URLs the queue message uses (same normalization as
+    _artifact_dir); rejects traversal and anything outside the prefix. A missing
+    path is allowed (nothing to contain), matching the pre-#125 behavior.
+    """
+    if not url:
+        return True
+    path = url
+    if path.startswith("file://"):
+        path = path[len("file://"):]
+    if not os.path.isabs(path):
+        return False
+    root = _storage_root().rstrip("/")
+    expected = os.path.normpath(f"{root}/{subdir}/{job_id}")
+    path = os.path.normpath(path)
+    return path == expected or path.startswith(expected + os.sep)
 
 
 def _artifact_components(filename: str) -> list[str] | None:
@@ -247,19 +274,99 @@ def list_jobs(conn: Connection, status: str | None, limit: int, offset: int, cus
     return {"jobs": [_public(row) for row in rows], "total": int(total_row["n"]), "limit": limit, "offset": offset}
 
 
-def report_progress(conn: Connection, job_id, body: dict, node_id: str | None) -> dict:
+def claim_job(conn: Connection, job_id, body: dict, node_id: str, settings: Settings) -> dict:
+    """#125 P1: bind a job to its claiming worker with a durable leased claim.
+
+    Called by a worker right after its blmove. Issues a one-time claim token
+    (only its SHA-256 hash is persisted) and returns the authoritative job
+    row with the lease expiry. Re-claiming overwrites the row, which is how
+    a reclaimed job rejects the old claimant's token.
+    """
+    row = _load_job(conn, job_id)
+    node_row = _load_node(conn, node_id, settings)
+    if node_row["state"] != "commissioned":
+        raise ApiError(409, "invalid_state", "node is not commissioned", {"state": node_row["state"]})
+    worker = conn.execute(
+        "SELECT * FROM workers WHERE worker_id = %s", (body.get("worker_id"),)
+    ).fetchone()
+    if worker is None:
+        raise ApiError(404, "worker_not_found", "worker is not registered")
+    if worker["node_id"] != node_id:
+        raise ApiError(403, "forbidden", "worker belongs to another node")
+    # Job type and queue name share the same domain ("prep"/"convert").
+    queue = row["type"]
+    if worker["worker_type"] != WORKER_FOR_QUEUE[queue]:
+        raise ApiError(403, "forbidden", "worker type does not match this job")
+    if queue not in (node_row["allowed_queues"] or []):
+        raise ApiError(403, "forbidden", "queue is not allowed for this node")
+    if row["status"] != "submitted":
+        raise ApiError(409, "invalid_state", "job is not claimable", {"status": row["status"]})
+    existing = conn.execute(
+        "SELECT lease_expires_at FROM job_claims WHERE job_id = %s", (job_id,)
+    ).fetchone()
+    if existing is not None and existing["lease_expires_at"] > utcnow():
+        raise ApiError(409, "claim_held", "job is already claimed", {"lease_expires_at": iso(existing["lease_expires_at"])})
+    token = secrets.token_hex(32)
+    now = utcnow()
+    lease = now + timedelta(seconds=settings.claim_lease_seconds)
+    attempt = int(row["retry_count"] or 0) + 1
+    conn.execute(
+        """
+        INSERT INTO job_claims (
+            job_id, node_id, worker_id, worker_type, token_hash,
+            attempt, lease_expires_at, claimed_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (job_id) DO UPDATE SET
+            node_id = EXCLUDED.node_id,
+            worker_id = EXCLUDED.worker_id,
+            worker_type = EXCLUDED.worker_type,
+            token_hash = EXCLUDED.token_hash,
+            attempt = EXCLUDED.attempt,
+            lease_expires_at = EXCLUDED.lease_expires_at,
+            claimed_at = EXCLUDED.claimed_at,
+            renewed_at = NULL
+        """,
+        (
+            job_id,
+            node_id,
+            worker["worker_id"],
+            worker["worker_type"],
+            hash_key(token),
+            attempt,
+            lease,
+            now,
+        ),
+    )
+    return {
+        "job": _public(row),
+        "claim_token": token,
+        "attempt": attempt,
+        "lease_expires_at": iso(lease),
+    }
+
+
+def report_progress(conn: Connection, job_id, body: dict, principal: Principal) -> dict:
+    _require_claim(conn, job_id, body, principal)
     row = _load_job(conn, job_id)
     if row["status"] not in ("in_progress", "converting"):
         raise ApiError(409, "invalid_state", "job is not in progress", {"status": row["status"]})
     now = utcnow()
+    # Never persist the claim token into the job row.
+    progress_data = {k: v for k, v in body.items() if k != "claim_token"}
     conn.execute(
         "UPDATE jobs SET progress = %s, updated_at = %s WHERE job_id = %s",
-        (Json(body), now, job_id),
+        (Json(progress_data), now, job_id),
     )
     return {"status": "ok"}
 
 
-def mark_in_progress(conn: Connection, job_id, worker_id: str, stage: str) -> dict:
+def mark_in_progress(conn: Connection, job_id, body: dict, principal: Principal) -> dict:
+    claim = _require_claim(conn, job_id, body, principal)
+    worker_id = str(claim["worker_id"]) if claim is not None else (body.get("worker_id") or "operator")
+    if claim is not None and body.get("worker_id") and str(body["worker_id"]) != worker_id:
+        raise ApiError(403, "forbidden", "worker_id does not match the claim")
+    stage = body.get("stage") or "prep"
     row = _load_job(conn, job_id)
     # Prep jobs: submitted → in_progress. Convert jobs (separate type): submitted → converting.
     if row["type"] == "convert" or stage == "convert":
@@ -287,24 +394,36 @@ def mark_in_progress(conn: Connection, job_id, worker_id: str, stage: str) -> di
     return {"status": "ok"}
 
 
-def _verify_claim_token(job_id, body: dict, redis_client: redis.Redis | None) -> None:
-    """Verify the claim token matches the current claim. Rejects stale workers."""
+def _require_claim(conn: Connection, job_id, body: dict, principal: Principal) -> dict | None:
+    """#125 P2: node principals must hold a valid, unexpired claim on the job.
+
+    Returns the claim row, or None for the explicit operator recovery
+    override (issue item 8). Replaces the old optional Redis-token check,
+    which silently skipped verification when the token or claim was
+    missing — the gap a compromised node used to act across the fleet.
+    """
+    if principal.key_class == "operator":
+        return None
     token = body.get("claim_token")
-    if token is None or redis_client is None:
-        return  # No token provided or no Redis — skip verification (backward compat)
-    stored = redis_client.hget(CLAIMS_HASH, str(job_id))
-    if stored is None:
-        return  # No claim record — job may have been completed already
-    # Claim record format: "timestamp:token"
-    parts = stored.decode() if isinstance(stored, bytes) else str(stored)
-    if ":" in parts:
-        stored_token = parts.split(":", 1)[1]
-        if stored_token != token:
-            raise ApiError(409, "stale_claim", "job has been re-claimed by another worker", {"status": "reclaimed"})
+    if not token:
+        raise ApiError(409, "claim_required", "claim_token is required for this job")
+    claim = conn.execute(
+        "SELECT * FROM job_claims WHERE job_id = %s", (job_id,)
+    ).fetchone()
+    if claim is None:
+        raise ApiError(409, "claim_required", "job has no active claim")
+    if not keys_equal(claim["token_hash"], hash_key(token)):
+        raise ApiError(409, "stale_claim", "claim token does not match the current claim")
+    if claim["lease_expires_at"] <= utcnow():
+        raise ApiError(409, "stale_claim", "claim lease has expired")
+    if claim["node_id"] != principal.node_id:
+        raise ApiError(403, "forbidden", "claim belongs to another node")
+    return claim
 
 
-def complete_job(conn: Connection, job_id, body: dict, worker_id: str, redis_client: redis.Redis | None = None) -> dict:
-    _verify_claim_token(job_id, body, redis_client)
+def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> dict:
+    claim = _require_claim(conn, job_id, body, principal)
+    worker_id = str(claim["worker_id"]) if claim is not None else "operator"
     row = _load_job(conn, job_id)
     now = utcnow()
     # Branch on job type so a fresh convert job (status submitted) can finish
@@ -321,6 +440,8 @@ def complete_job(conn: Connection, job_id, body: dict, worker_id: str, redis_cli
         if body.get("performance_style") is not None:
             phase_data["performance_style"] = body["performance_style"]
         output_url = body.get("output_url")
+        if claim is not None and not _artifact_within_job_prefix(output_url, "audio", job_id):
+            raise ApiError(400, "artifact_path_outside_prefix", "output_url is outside the job's audio prefix")
         conn.execute(
             "UPDATE jobs SET status = %s, output_url = %s, convert = %s, updated_at = %s WHERE job_id = %s",
             (new_status, output_url, Json(phase_data), now, job_id),
@@ -337,6 +458,8 @@ def complete_job(conn: Connection, job_id, body: dict, worker_id: str, redis_cli
         if body.get("skipped_pages") is not None:
             phase_data["skipped_pages"] = body["skipped_pages"]
         package_url = body.get("package_url")
+        if claim is not None and not _artifact_within_job_prefix(package_url, "packages", job_id):
+            raise ApiError(400, "artifact_path_outside_prefix", "package_url is outside the job's package prefix")
         conn.execute(
             "UPDATE jobs SET status = %s, package_url = %s, prep = %s, updated_at = %s WHERE job_id = %s",
             (new_status, package_url, Json(phase_data), now, job_id),
@@ -347,8 +470,16 @@ def complete_job(conn: Connection, job_id, body: dict, worker_id: str, redis_cli
 
 
 
-def fail_job(conn: Connection, job_id, body: dict, worker_id: str, redis_client: redis.Redis, settings: Settings) -> dict:
-    _verify_claim_token(job_id, body, redis_client)
+def fail_job(
+    conn: Connection,
+    job_id,
+    body: dict,
+    principal: Principal,
+    redis_client: redis.Redis,
+    settings: Settings,
+) -> dict:
+    claim = _require_claim(conn, job_id, body, principal)
+    worker_id = str(claim["worker_id"]) if claim is not None else "operator"
     row = _load_job(conn, job_id)
     now = utcnow()
     error = body.get("error") or "unknown error"
