@@ -11,6 +11,7 @@ import yaml
 
 from cli.hosts import linux_paths, windows_paths
 from cli.policy import PolicyError, validate_api_url, validate_redis_advertise
+from cli.realhost import SUPPORTED_DISTROS
 from cli.state import dump_env, parse_env
 
 EXIT_OK = 0
@@ -258,10 +259,29 @@ def render_node_env(state: dict, llm: dict | None = None) -> dict:
     }
 
 
-def _check_linux_coordinator(host) -> int | None:
+def _distro_unsupported(host, messages: list[str] | None = None) -> bool:
+    """True when the host's distro is outside the support matrix (#127).
+
+    Windows hosts are never distro-checked (the CLI has a separate Windows
+    path). Linux hosts must be in SUPPORTED_DISTROS; anything else fails
+    fast with the detected distro named in the error.
+    """
+    if host.os_name == "windows":
+        return False
+    if host.os_name == "linux" and host.distro in SUPPORTED_DISTROS:
+        return False
+    if messages is not None:
+        messages.append(
+            f"unsupported distro {host.distro!r}: supported linux distros are "
+            + ", ".join(SUPPORTED_DISTROS)
+        )
+    return True
+
+
+def _check_linux_coordinator(host, messages: list[str] | None = None) -> int | None:
     if host.os_name == "windows":
         return EXIT_PRECONDITION
-    if host.os_name == "linux" and host.distro not in {"debian", "ubuntu"}:
+    if _distro_unsupported(host, messages):
         return EXIT_PRECONDITION
     if not host.is_root():
         return EXIT_PRECONDITION
@@ -278,7 +298,7 @@ def _guard_urls(state: dict, api_url: str, redis_host: str) -> int | None:
 
 
 def install_coordinator(host, state: dict, messages: list[str], force: bool = False) -> dict:
-    blocked = _check_linux_coordinator(host)
+    blocked = _check_linux_coordinator(host, messages)
     if blocked:
         return {"code": blocked, "changed": False}
     api_url = state.get("api_url") or "http://127.0.0.1:8000/api/v1"
@@ -319,7 +339,7 @@ def install_node(host, state: dict, api, messages: list[str], force: bool = Fals
     if not host.is_root():
         return {"code": EXIT_PRECONDITION, "changed": False}
     windows = host.os_name == "windows"
-    if not windows and host.distro not in {"debian", "ubuntu"}:
+    if _distro_unsupported(host, messages):
         return {"code": EXIT_PRECONDITION, "changed": False}
     api_url = state.get("coordinator_url") or ""
     redis_host = str((state.get("redis") or {}).get("host") or "")
@@ -536,6 +556,8 @@ def _verify_compose_service(compose: str, service: str, messages: list[str]) -> 
 
 
 def uninstall_node(host, state: dict, api, purge: bool, local_only: bool, messages: list[str]) -> dict:
+    if _distro_unsupported(host, messages):
+        return {"code": EXIT_PRECONDITION, "changed": False}
     paths = windows_paths() if host.os_name == "windows" else linux_paths()
     if not local_only and api is not None and state.get("operator_api_key") and state.get("node_id"):
         api.drain(state["coordinator_url"], state["operator_api_key"], state["node_id"])
@@ -554,7 +576,7 @@ def uninstall_node(host, state: dict, api, purge: bool, local_only: bool, messag
 
 
 def uninstall_coordinator(host, purge: bool, messages: list[str]) -> dict:
-    blocked = _check_linux_coordinator(host)
+    blocked = _check_linux_coordinator(host, messages)
     if blocked:
         return {"code": blocked, "changed": False}
     paths = linux_paths()

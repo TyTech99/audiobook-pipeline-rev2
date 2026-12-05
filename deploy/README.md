@@ -56,9 +56,22 @@ Local file storage under `STORAGE_ROOT`, default `/var/lib/audiobook`. Prep pack
 - `API_KEY` (node key) in `/etc/audiobook/node.env` (node host)
 - `REDIS_PASSWORD` in both env files
 
+## Supported Linux distributions
+
+The CLI installs and manages Docker through the distribution's own package manager.
+
+| Distro | Package manager | Docker packages installed | Notes |
+| --- | --- | --- | --- |
+| debian | `apt-get` | `docker-ce` | Docker's own repository packages. |
+| ubuntu | `apt-get` | `docker-ce` | Same as debian. |
+| arch | `pacman` | `docker`, `docker-compose` | Arch's `docker` package does not pull in the `docker compose` plugin; the separate `docker-compose` package provides it. Omarchy (`ID_LIKE=arch`) is detected as arch. |
+| fedora | `dnf` | `moby-engine`, `docker-cli`, `docker-compose` | Fedora ships no package named `docker`; this is the official F41+ set. |
+
+Unknown distros fail fast: install and uninstall refuse to run and name the detected distro in the error. Detection reads `/etc/os-release` (ID, then ID_LIKE); fedora derivatives such as rhel, almalinux, rocky, and centos are named as themselves and are not supported.
+
 ## How to install standalone
 
-Use this when one Debian or Ubuntu host runs the coordinator and the only node.
+Use this when one Linux host runs the coordinator and the only node.
 
 1. Copy the example state file.
 
@@ -164,7 +177,7 @@ sudo cp deploy/examples/node.example.yaml /etc/audiobook/node.yaml
 sudo PYTHONPATH=. python3 -m cli node install --state /etc/audiobook/node.yaml
 ```
 
-This installs `docker-ce` if it is missing, writes `/etc/audiobook/node.env`, and installs `audiobook-supervisor.service`. The service writes `/etc/audiobook/hardware.json` from `nvidia-smi` when the driver is present, builds the supervisor image, and runs that container with `/var/run/docker.sock` mounted.
+This installs Docker if it is missing — `docker-ce` on Debian/Ubuntu, the distro's own packages elsewhere (see the support matrix) — writes `/etc/audiobook/node.env`, and installs `audiobook-supervisor.service`. The service writes `/etc/audiobook/hardware.json` from `nvidia-smi` when the driver is present, builds the supervisor image, and runs that container with `/var/run/docker.sock` mounted.
 
 6. Confirm the supervisor is running.
 
