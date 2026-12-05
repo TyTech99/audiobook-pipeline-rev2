@@ -59,6 +59,28 @@ def _artifact_dir(row: dict) -> str | None:
     return url.rstrip("/") + "/"
 
 
+def _artifact_within_job_prefix(url: str | None, subdir: str, job_id) -> bool:
+    """#125 P4: a completion artifact must live under the job's expected prefix.
+
+    Until #124 lands, a node may only point a completion at
+    {STORAGE_ROOT}/{subdir}/{job_id}/. Accepts the bare absolute paths workers
+    report and the file:// URLs the queue message uses (same normalization as
+    _artifact_dir); rejects traversal and anything outside the prefix. A missing
+    path is allowed (nothing to contain), matching the pre-#125 behavior.
+    """
+    if not url:
+        return True
+    path = url
+    if path.startswith("file://"):
+        path = path[len("file://"):]
+    if not os.path.isabs(path):
+        return False
+    root = _storage_root().rstrip("/")
+    expected = os.path.normpath(f"{root}/{subdir}/{job_id}")
+    path = os.path.normpath(path)
+    return path == expected or path.startswith(expected + os.sep)
+
+
 def _artifact_components(filename: str) -> list[str] | None:
     """Split an artifact path into safe components, or None if unsafe."""
     parts = [p for p in filename.split("/") if p]
@@ -418,6 +440,8 @@ def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> 
         if body.get("performance_style") is not None:
             phase_data["performance_style"] = body["performance_style"]
         output_url = body.get("output_url")
+        if claim is not None and not _artifact_within_job_prefix(output_url, "audio", job_id):
+            raise ApiError(400, "artifact_path_outside_prefix", "output_url is outside the job's audio prefix")
         conn.execute(
             "UPDATE jobs SET status = %s, output_url = %s, convert = %s, updated_at = %s WHERE job_id = %s",
             (new_status, output_url, Json(phase_data), now, job_id),
@@ -434,6 +458,8 @@ def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> 
         if body.get("skipped_pages") is not None:
             phase_data["skipped_pages"] = body["skipped_pages"]
         package_url = body.get("package_url")
+        if claim is not None and not _artifact_within_job_prefix(package_url, "packages", job_id):
+            raise ApiError(400, "artifact_path_outside_prefix", "package_url is outside the job's package prefix")
         conn.execute(
             "UPDATE jobs SET status = %s, package_url = %s, prep = %s, updated_at = %s WHERE job_id = %s",
             (new_status, package_url, Json(phase_data), now, job_id),

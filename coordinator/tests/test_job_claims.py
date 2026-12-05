@@ -541,3 +541,105 @@ def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql):
     )
     assert completed.status_code == 200, completed.text
     assert completed.json()["status"] == "prep_complete"
+
+
+def _setup_claimed_convert(app, node_id="convert-node"):
+    invited = _invite(app, node_id, queues=("convert",))
+    key = invited["node_api_key"]
+    # convert queue requires a GPU on the node (effective_queues rule)
+    _register_node(app, node_id, key, queues=("convert",), gpu={"model": "RTX 4090", "vram_gb": 24})
+    worker = _register_worker(app, node_id, key, "tts")
+    job_id = _submit_job(app, "convert")
+    response = _claim(app, key, job_id, worker["worker_id"])
+    assert response.status_code == 200, response.text
+    return {
+        "key": key,
+        "worker": worker,
+        "job_id": job_id,
+        "token": response.json()["claim_token"],
+    }
+
+
+def test_complete_package_outside_prefix_rejected(app, sql):
+    """#125 P4: a node may not point a completion at another job's package dir."""
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "package_url": "/var/lib/audiobook/packages/some-other-job/",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "artifact_path_outside_prefix"
+
+
+def test_complete_traversal_path_rejected(app, sql):
+    """#125 P4: traversal out of the job prefix is rejected, not normalized away."""
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "package_url": f"/var/lib/audiobook/packages/{s['job_id']}/../../../etc/passwd",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "artifact_path_outside_prefix"
+
+
+def test_complete_bare_path_in_prefix_succeeds(app, sql):
+    """Workers report bare absolute paths (no file://); those must be accepted."""
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "package_url": f"/var/lib/audiobook/packages/{s['job_id']}/",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "prep_complete"
+
+
+def test_complete_convert_output_outside_prefix_rejected(app, sql):
+    s = _setup_claimed_convert(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "output_url": "/var/lib/audiobook/audio/some-other-job/",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "artifact_path_outside_prefix"
+
+
+def test_complete_convert_output_in_prefix_succeeds(app, sql):
+    s = _setup_claimed_convert(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=_node_headers(s["key"]),
+        json={
+            "output_url": f"file:///var/lib/audiobook/audio/{s['job_id']}/",
+            "claim_token": s["token"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "complete"
+
+
+def test_operator_complete_arbitrary_path_allowed(app, sql):
+    """Issue item 8: the operator recovery override is not path-constrained."""
+    s = _setup_claimed_prep(app)
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=OP,
+        json={"package_url": "/var/lib/audiobook/packages/some-other-job/"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "prep_complete"
