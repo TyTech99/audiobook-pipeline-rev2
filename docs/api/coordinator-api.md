@@ -8,6 +8,12 @@ REST API for job submission, status tracking, and worker management.
 http://coordinator:8000/api/v1
 ```
 
+A machine-readable OpenAPI reference generated from the live app is checked
+in at [`openapi.json`](openapi.json). Regenerate it with
+`docs/api/generate_openapi.py` after route or model changes; the test suite
+(`coordinator/tests/test_api_reference.py`) fails if it drifts from the
+implementation.
+
 ## Authentication
 
 Callers send an API key in the `Authorization` header:
@@ -96,15 +102,14 @@ Requires an **operator** key.
 POST /jobs
 ```
 
-Requires an **operator** key. The `input_url` is the `package_url` returned by a completed prep job.
+Requires an **operator** key. A convert job references the book package by `prep_job_id`: the coordinator runs the **package admission gate** (manifest version, quality profile, artifact completeness, checksum integrity, semantic cross-references) against the completed prep job's package before the job is queued. A job that fails admission is rejected and never reaches the recipe container.
 
 **Request:**
 
 ```json
 {
   "type": "convert",
-  "input_format": "epub",
-  "input_url": "file:///var/lib/audiobook/packages/{prep_job_id}/",
+  "prep_job_id": "{prep_job_id}",
   "metadata": {
     "performance_style": "neutral",
     "voice_recipe": {}
@@ -117,11 +122,23 @@ Requires an **operator** key. The `input_url` is the `package_url` returned by a
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `type` | string | Yes | `convert` |
-| `input_format` | string | Yes | `epub` (the book package format) |
-| `input_url` | string | Yes | `package_url` from the prep job |
+| `prep_job_id` | string | Yes | The completed prep job whose package is converted |
 | `metadata` | object | No | Optional. See below. |
 | `metadata.performance_style` | string | No | Performance style (default `neutral`). Validated against the recipe's supported styles. |
 | `metadata.voice_recipe` | object | No | Voice recipe override. Empty object uses the default recipe image. |
+
+**Admission errors** (on top of the standard `400`/`401` errors):
+
+| HTTP | `error.code` | Meaning |
+|------|--------------|---------|
+| 404 | `package_not_found` | No prep job with that id, or its package has no manifest |
+| 409 | `package_stale` | The prep job has not reached `prep_complete` |
+| 422 | `package_incomplete` | No package URL, not accessible on this host, or required artifacts missing |
+| 422 | `package_corrupt` | Manifest or artifact failed checksum verification |
+| 422 | `package_version_unsupported` | Manifest version is not supported |
+| 422 | `package_invalid` | Package failed semantic or cross-artifact validation |
+
+`error.details.violations` lists every contract violation (code + message).
 
 **Response (201):**
 
