@@ -1422,6 +1422,23 @@ def test_build_page_ledger_uses_passed_fm_sections():
     assert ledger["pages"][1]["section"] == "chapter-1"
 
 
+def test_build_page_ledger_epub_chapter_structure_items():
+    # Issue #139: chapters carry page numbers (ints), not page dicts. The
+    # epub structure builder must map them to items, not call .get on ints.
+    from worker.prep.page_ledger import build_page_ledger
+
+    pages = [
+        {"page": 1, "item": "ch1.xhtml", "text": "Chapter 1\n\nBody text.", "action": "kept", "reason": "body text"},
+        {"page": 2, "item": "ch2.xhtml", "text": "More content.", "action": "kept", "reason": "body text"},
+    ]
+    chapters = [
+        {"number": 1, "title": "Chapter 1", "section": "chapter-1", "start_page": 1, "end_page": 2, "pages": [1, 2]},
+    ]
+    ledger = build_page_ledger("epub", "test.epub", pages, chapters)
+    chapter_section = next(s for s in ledger["structure"] if s["section"] == "chapter-1")
+    assert chapter_section["items"] == ["ch1.xhtml", "ch2.xhtml"]
+
+
 def test_detect_chapters_uses_passed_fm_sections():
     # A page marked as TOC via passed-in fm_sections must be excluded
     # from the heading scan even when its text lacks TOC heuristics.
