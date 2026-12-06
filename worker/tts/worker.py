@@ -19,21 +19,50 @@ from worker.common.storage import download_dir, upload_dir
 logger = logging.getLogger("worker.tts")
 
 
+class JobCancelled(Exception):
+    """Raised when a job is cancelled while being processed."""
+
+    def __init__(self, job_id: str):
+        self.job_id = job_id
+        super().__init__(f"Job {job_id} was cancelled")
+
+
 class RecipeRunner:
     """Runs the recipe container. Tests replace this with a stub."""
 
-    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None) -> int:
+    def run(
+        self,
+        image: str,
+        input_dir: str,
+        output_dir: str,
+        env: dict,
+        models_dir: str | None = None,
+        cancel_check=None,
+    ) -> int:
         raise NotImplementedError
 
 
 class DockerRecipeRunner(RecipeRunner):
-    def __init__(self):
+    def __init__(self, client=None):
+        if client is not None:
+            self.client = client
+            return
         import docker
 
         self.client = docker.from_env()
 
-    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None) -> int:
+    def run(
+        self,
+        image: str,
+        input_dir: str,
+        output_dir: str,
+        env: dict,
+        models_dir: str | None = None,
+        cancel_check=None,
+        poll_seconds: float = 5,
+    ) -> int:
         import docker.types
+        from requests.exceptions import ReadTimeout
 
         volumes = {
             input_dir: {"bind": "/input", "mode": "ro"},
@@ -83,7 +112,27 @@ class DockerRecipeRunner(RecipeRunner):
         except Exception as exc:
             raise RuntimeError(f"recipe container GPU launch failed: {exc}") from exc
         try:
-            result = container.wait(timeout=7200)
+            # Poll the container in short waits so a cancellation flag set
+            # mid-run stops the container promptly instead of after the full
+            # 7200s wait (#102). cancel_check raises JobCancelled; the finally
+            # below then force-removes the running container.
+            deadline = time.monotonic() + 7200
+            while True:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Recipe container timed out after 7200s")
+                try:
+                    result = container.wait(timeout=poll_seconds)
+                    break
+                except ReadTimeout:
+                    if cancel_check is not None:
+                        try:
+                            cancel_check()
+                        except JobCancelled:
+                            try:
+                                container.kill()
+                            except Exception:
+                                pass
+                            raise
             code = int(result.get("StatusCode", 1))
             if code != 0:
                 # Preserve the recipe's dying words (#105): the container's
@@ -133,6 +182,21 @@ class TTSWorker:
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
+
+    def check_cancelled(self, job_id: str) -> None:
+        """Check if a job has been cancelled. Raises JobCancelled if so."""
+        if self.redis.exists(f"job:cancel:{job_id}"):
+            self.redis.delete(f"job:cancel:{job_id}")
+            raise JobCancelled(job_id)
+
+    def _cancel_check(self, job_id: str):
+        """Callable the recipe runner polls while the container runs:
+        raises JobCancelled when the cancel flag is set (#102)."""
+
+        def check() -> None:
+            self.check_cancelled(job_id)
+
+        return check
 
     def _start_job_heartbeat(self, job_id: str) -> None:
         """Start a background thread that updates the worker heartbeat in
@@ -270,7 +334,9 @@ class TTSWorker:
             package_url = job.get("package_url") or job.get("input_url") or ""
             if not package_url:
                 raise RuntimeError("convert job missing package_url and input_url")
+            self.check_cancelled(job_id)
             download_dir(package_url, input_dir)
+            self.check_cancelled(job_id)
 
             env = {
                 "RECIPE_VERSION": recipe.get("version", ""),
@@ -299,13 +365,16 @@ class TTSWorker:
             code = self.runner.run(
                 image, str(input_dir), str(output_dir), env,
                 models_dir=str(models_dir) if models_dir else None,
+                cancel_check=self._cancel_check(job_id),
             )
+            self.check_cancelled(job_id)
             if code != 0:
                 raise RuntimeError(f"Recipe container exited {code}")
 
             root = storage_root
             output_prefix = self.settings.get("output_prefix") or f"file://{root}/audio/{job_id}/"
             output_url = upload_dir(output_dir, output_prefix)
+            self.check_cancelled(job_id)
         finally:
             # Job staging cleanup; a crash leaves inert data under
             # <storage_root>/tmp/, never a broken bind path.
@@ -341,6 +410,11 @@ class TTSWorker:
                 self.heartbeat(job_id)
                 self.process_job(job)
                 self.ack_job(job)
+            except JobCancelled as exc:
+                # Cancelled job: drop the claim, do not post /fail — the
+                # coordinator already flipped the row to cancelled (#102).
+                logger.info("Job %s cancelled; stopping the worker on this job", exc.job_id)
+                self.nack_job(job, "cancelled")
             except Exception as exc:
                 logger.error("Job %s failed: %s", job.get("job_id"), exc)
                 try:
