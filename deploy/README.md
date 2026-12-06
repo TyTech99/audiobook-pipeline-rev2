@@ -182,6 +182,14 @@ Do everything in the prep section, with these differences.
 - On Linux, the package list adds `nvidia-container-toolkit`.
 - On Windows, after install, set `gpu` in `C:\ProgramData\audiobook\hardware.json`. The installer writes `gpu` as null.
 
+#### GPU pinning (`GPU_DEVICE`)
+
+A node with more than one GPU can dedicate specific GPUs to TTS — for example, `GPU_DEVICE=1` leaves GPU0 free for the LLM server. Set it in `/etc/audiobook/node.env`, which the supervisor service reads; restart `audiobook-supervisor.service` after editing.
+
+- The value is a comma-separated list of GPU ids as `nvidia-smi` numbers them. `GPU_DEVICE=1` pins the TTS worker to GPU 1; `GPU_DEVICE=0,1` allows both.
+- `all`, empty, or unset requests every GPU — the backward-compat default, the behavior before this setting existed.
+- The supervisor requests a GPU for TTS workers only, and passes `GPU_DEVICE` through to them. The TTS worker pins the recipe containers it starts to the same ids. A TTS recipe container that gets no GPU request fails the job instead of falling back to CPU.
+
 ### Windows node
 
 Windows can run a node only. Open PowerShell as Administrator and run the CLI from the checkout.
