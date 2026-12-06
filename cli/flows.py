@@ -466,6 +466,13 @@ def _update_coordinator(host, root: Path, revision: str, messages: list[str]) ->
     # The compose build context only sees the nested package dir (#53).
     host.remove_prefix(prefix + "/coordinator")
     _copy_tree(host, package, prefix + "/coordinator")
+    # #126: coordinator.Dockerfile COPYs package_contract into the image;
+    # the build context is the prefix, so sync it beside coordinator/.
+    if not (root / "package_contract").is_dir():
+        messages.append("source is missing the package_contract/ package")
+        return {"code": EXIT_PRECONDITION, "changed": False}
+    host.remove_prefix(prefix + "/package_contract")
+    _copy_tree(host, root / "package_contract", prefix + "/package_contract")
     host.write(prefix + "/coordinator.Dockerfile", (root / "deploy" / "coordinator.Dockerfile").read_text())
     build = _run(["docker", "compose", "-f", compose, "build", "coordinator"])
     if build.returncode != 0:
@@ -490,7 +497,8 @@ def _update_node(host, root: Path, revision: str, messages: list[str]) -> dict:
     if host.read(paths["node_env"]) is None or unit not in host.units:
         messages.append("node is not installed; run 'node install' first")
         return {"code": EXIT_PRECONDITION, "changed": False}
-    packages = {"supervisor": root / "supervisor", "worker": root / "worker", "recipe": root / "recipe"}
+    # #126: package_contract ships beside worker/ (worker-prep.Dockerfile COPYs it).
+    packages = {"supervisor": root / "supervisor", "worker": root / "worker", "package_contract": root / "package_contract", "recipe": root / "recipe"}
     for name, path in packages.items():
         if not path.is_dir() or not any(path.iterdir()):
             messages.append(f"source is missing the {name}/ package")
@@ -500,6 +508,8 @@ def _update_node(host, root: Path, revision: str, messages: list[str]) -> dict:
     _copy_tree(host, packages["supervisor"], prefix + "/supervisor")
     host.remove_prefix(prefix + "/worker")
     _copy_tree(host, packages["worker"], prefix + "/worker")
+    host.remove_prefix(prefix + "/package_contract")
+    _copy_tree(host, packages["package_contract"], prefix + "/package_contract")
     host.remove_prefix(prefix + "/recipe")
     _copy_tree(host, packages["recipe"], prefix + "/recipe")
     _write_node_build_files(host, root, prefix)
@@ -729,6 +739,9 @@ def _install_coordinator_files(host, prefix: str, state: dict) -> None:
     host.write(prefix + "/docker-compose.dev.yml", compose)
     host.write(prefix + "/coordinator.Dockerfile", (root / "deploy" / "coordinator.Dockerfile").read_text())
     _copy_tree(host, root / "coordinator", prefix + "/coordinator")
+    # #126: coordinator.Dockerfile COPYs package_contract into the image
+    # (the admission gate imports it); PYTHONPATH is /opt/audiobook.
+    _copy_tree(host, root / "package_contract", prefix + "/package_contract")
     host.write(prefix + "/config/coordinator.yaml", (root / "config" / "coordinator.yaml").read_text())
 
 
@@ -756,6 +769,8 @@ def _install_supervisor_files(host, prefix: str, state: dict | None = None) -> N
     host.write(prefix + "/record-hardware.sh", RECORD_HARDWARE)
     _copy_tree(host, root / "supervisor", prefix + "/supervisor")
     _copy_tree(host, root / "worker", prefix + "/worker")
+    # #126: worker images COPY package_contract (the prep worker imports it).
+    _copy_tree(host, root / "package_contract", prefix + "/package_contract")
     llm = resolve_llm_config(state, _existing_llm_block(host, prefix))
     coordinator_url = (state or {}).get("coordinator_url") or ""
     redis_cfg = (state or {}).get("redis") or {}
