@@ -2,7 +2,7 @@
 name: audiobook-dev-quickstart
 description: Use when starting ANY dev, test, or QA work in audiobook-pipeline-rev2 — the framing digest. Read this FIRST instead of re-reading README/docs. Carries the architecture map, the files that matter, the exact test-env recipe, the expected baseline, and the worktree quick-form.
 category: devops
-version: "1.0"
+version: "1.1"
 author: Hermes Agent
 license: MIT
 metadata:
@@ -25,7 +25,9 @@ PDF/EPUB → audiobook, two job types, two stages, host-local storage:
 1. **Prep** (CPU): source → book package (clean EPUB, narrator script, page
    ledger, cover, metadata, LLM analysis). Ends at `prep_complete`.
 2. **Convert** (GPU): book package → audiobook via a voice-recipe container.
-   Ends at `complete`.
+   Ends at `complete`. Convert submission requires `prep_job_id` and passes
+   the **admission gate** (`coordinator/services/admission.py`) — the
+   package is validated against the contract before enqueue (#126).
 
 A **coordinator** (FastAPI, port :8000, Docker Compose) owns Postgres state +
 Redis queues. **Workers** claim jobs off Redis (`blmove`), write heartbeat
@@ -54,6 +56,17 @@ on whichever worker claimed the job, under `/var/lib/audiobook`.
    `clean_db` fixture TRUNCATES — never point it at live state),
    `tests/test_e2e.py` (coordinator + prep worker end-to-end),
    `worker/prep/tests/test_prep.py`, `worker/tts/tests/test_tts.py`.
+10. `package_contract/` — shared pure-stdlib contract package:
+    `build_manifest()` (prep output), `validate_package_dir()` + `Violation`
+    codes, `ARTIFACT_LOGICAL_NAMES` (11 logical names), `QUALITY_PROFILES`,
+    pronunciation resolution (#75, validation only). One behavior, one place
+    — imported by `worker/prep/worker.py` and
+    `coordinator/services/admission.py` (convert gate: 404
+    `package_not_found` / 409 `package_stale` / 422 incomplete, corrupt,
+    version_unsupported, invalid).
+11. `docs/api/openapi.json` — generated reference
+    (`docs/api/generate_openapi.py`); `coordinator/tests/test_api_reference.py`
+    fails on drift — regenerate after model changes.
 
 ## Test environment — the exact recipe
 
@@ -94,6 +107,34 @@ trap). Remaining known failures on main: 4 ×
 repaired test-only in PR #128, pending merge) and the e2e FakeRedis harness
 gap above. Full suite with test PG+Redis up: 253 collected; 248 passed;
 5 failed (all known).
+
+**Current baseline (2026-12-06, #126 branch `adebebb`, QA 350/0 reconciled):**
+QA's "whole repo" includes `recipe/` (89 tests) — the 6-dir command above
+excludes it. Whole repo:
+`pytest tests/ supervisor/tests cli/tests coordinator/tests worker/prep/tests worker/tts/tests recipe/ -q`
+→ **427 passed, 0 failed, 0 skipped** (abtest fixtures; `REDIS_PASSWORD`
+empty — export `DATABASE_URL` AND `REDIS_PASSWORD` before running or ~71
+fixture-dependent tests silently skip). The branch adds 77 tests over the
+`4f5750d` baseline (62 contract + 9 admission + 3 API-reference + 3
+deploy-sync); 0 removed (4 "removed" functions are migration replacements
+in `test_job_claims.py`/`test_jobs.py`, net zero).
+
+## Deploy: shared top-level packages (#126 lesson)
+
+Images build from the **prefix** context — the installed compose uses
+`context: .` and the node's `build-images.sh` resolves `CONTEXT=prefix` —
+not the repo root. A new top-level package (like `package_contract/`) needs
+**all** of:
+
+1. a `COPY <pkg>` line in every Dockerfile whose image imports it
+   (`PYTHONPATH=/opt/audiobook` already resolves top-level packages);
+2. sync in `cli/flows.py`: coordinator install (`_install_coordinator_files`)
+   and update (`_update_coordinator`), node install
+   (`_install_supervisor_files`) and update (`_update_node` packages map).
+
+Miss any of these and the image build fails on the host with a missing
+context path — a repo-checkout build never shows it. `cli/tests/test_flows.py`
+covers the sync side (#126).
 
 ## Live deployment — learn it live
 
