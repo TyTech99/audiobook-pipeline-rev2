@@ -6,6 +6,7 @@ jobs complete via the coordinator-issued claim token (#125). No operator-key
 shortcut on the worker side.
 """
 
+import hashlib
 import io
 import json
 import os
@@ -19,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from coordinator.config import Settings
 from coordinator.main import create_app
+from package_contract import MANIFEST_VERSION, validate_package_dir
 from worker.prep.worker import PrepWorker
 
 DSN = os.environ.get(
@@ -220,6 +222,26 @@ def test_e2e_prep_job(e2e_app, clean_e2e, tmp_path):
     assert body["status"] == "prep_complete"
     assert body["package_url"] is not None
     assert body["prep"]["total_pages"] == 2
+
+    # #126 D1: the manifest on disk is the contract manifest
+    manifest = json.loads((package_dir / "manifest.json").read_text())
+    assert manifest["version"] == MANIFEST_VERSION
+    assert manifest["quality_profile"] == "high"
+    assert manifest["job_id"] == job_id
+    assert manifest["artifacts"]["epub"] == "book.epub"
+    assert manifest["artifacts"]["script"] == "script.json"
+    assert manifest["artifacts"]["page_ledger"] == "page-ledger.json"
+    assert manifest["artifacts"]["llm_analysis"] == "llm-analysis.json"
+    assert manifest["artifacts"]["cover"] == "cover.jpg"
+    assert manifest["validation"]["page_parity"] is True
+    assert manifest["statistics"]["total_pages"] == 2
+    for filename, expected in manifest["checksums"].items():
+        actual = hashlib.sha256((package_dir / filename).read_bytes()).hexdigest()
+        assert actual == expected, f"checksum mismatch for {filename}"
+
+    # #126 D5: the real prep output passes the contract gate
+    violations = validate_package_dir(package_dir)
+    assert [(v.code, v.message) for v in violations] == []
 
 
 def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
