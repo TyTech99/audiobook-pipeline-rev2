@@ -262,9 +262,6 @@ def test_tts_worker_fails_on_nonzero_exit(tmp_path):
 
 def _cancel_fake_redis(flag_set=True):
     class FakeRedis:
-        def exists(self, key):
-            return 0
-
         def __init__(self):
             self.flag = flag_set
             self.deleted = []
