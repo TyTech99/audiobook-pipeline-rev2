@@ -32,12 +32,15 @@ def _response(status: int = 200, body: dict | None = None):
 class StubRunner(RecipeRunner):
     """Never invoked in claim-flow tests; present for the TTSWorker seam."""
 
-    def run(self, image, input_dir, output_dir, env, models_dir=None):
+    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
         raise AssertionError("runner is not used in claim-flow tests")
 
 
 class RecordingRedis:
     """One blmove delivery; records hset/hdel/lrem/delete."""
+
+    def exists(self, key):
+        return 0
 
     def __init__(self, message: str | None = None):
         self.message = message
@@ -227,7 +230,7 @@ class SlowRunner(RecipeRunner):
     def __init__(self, duration: float):
         self.duration = duration
 
-    def run(self, image, input_dir, output_dir, env, models_dir=None):
+    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
         time.sleep(self.duration)
         return 0
 

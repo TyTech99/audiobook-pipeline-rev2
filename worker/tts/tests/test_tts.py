@@ -20,7 +20,7 @@ class StubRunner(RecipeRunner):
         self.code = code
         self.calls = []
 
-    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None) -> int:
+    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None, cancel_check=None) -> int:
         self.calls.append({"image": image, "input": input_dir, "output": output_dir, "env": env})
         if self.code != 0:
             return self.code
@@ -114,6 +114,9 @@ def test_tts_worker_process_job(tmp_path):
     output_prefix.mkdir()
 
     class FakeRedis:
+        def exists(self, key):
+            return 0
+
         def blmove(self, src, dst, timeout=30, src_end=None, dst_end=None):
             return None
 
@@ -201,6 +204,9 @@ def test_tts_worker_fails_on_nonzero_exit(tmp_path):
     (input_dir / "script.json").write_text("{}")
 
     class FakeRedis:
+        def exists(self, key):
+            return 0
+
         def blmove(self, src, dst, timeout=30, src_end=None, dst_end=None):
             return None
 
@@ -249,3 +255,248 @@ def test_tts_worker_fails_on_nonzero_exit(tmp_path):
 
     with pytest.raises(RuntimeError, match="exited 1"):
         worker.process_job(job)
+
+
+# --- cancellation (#102) ---
+
+
+def _cancel_fake_redis(flag_set=True):
+    class FakeRedis:
+        def exists(self, key):
+            return 0
+
+        def __init__(self):
+            self.flag = flag_set
+            self.deleted = []
+
+        def exists(self, key):
+            return 1 if self.flag else 0
+
+        def delete(self, key):
+            self.deleted.append(key)
+            return 1
+
+        def hset(self, *a, **k):
+            return 1
+
+        def hdel(self, *a, **k):
+            return 1
+
+        def lrem(self, *a, **k):
+            return 0
+
+        def blmove(self, *a, **k):
+            return None
+
+    return FakeRedis()
+
+
+def _fake_http_for_cancel():
+    class FakeHttp:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.calls.append({"url": url, "json": json})
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+        def delete(self, url, headers=None):
+            self.calls.append({"url": url})
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+    return FakeHttp()
+
+
+def test_check_cancelled_raises_when_flag_set():
+    from worker.tts.worker import TTSWorker, JobCancelled
+
+    worker = TTSWorker(
+        {"node_id": "n", "coordinator_url": "http://c:8000/api/v1", "api_key": "k",
+         "redis_host": "localhost", "redis_port": 6379},
+        runner=StubRunner(),
+        http=_fake_http_for_cancel(),
+        redis_client=_cancel_fake_redis(flag_set=True),
+    )
+    with pytest.raises(JobCancelled, match="test-job"):
+        worker.check_cancelled("test-job")
+
+
+def test_process_job_raises_job_cancelled_before_runner_when_flag_set(tmp_path):
+    from worker.tts.worker import TTSWorker, JobCancelled
+
+    redis_fixture = _cancel_fake_redis(flag_set=True)
+    http = _fake_http_for_cancel()
+    runner = StubRunner(code=0)
+    settings = {
+        "node_id": "test-node",
+        "coordinator_url": "http://coordinator:8000/api/v1",
+        "api_key": "key",
+        "redis_host": "localhost",
+        "redis_port": 6379,
+        "storage_root": str(tmp_path),
+        "output_prefix": str(tmp_path / "out") + "/",
+    }
+    worker = TTSWorker(settings, runner=runner, http=http, redis_client=redis_fixture)
+
+    job = {
+        "job_id": "test-job",
+        "package_url": "file://" + str(tmp_path) + "/",
+        "voice_recipe": {"image": "test:latest"},
+        "performance_style": "neutral",
+    }
+    with pytest.raises(JobCancelled):
+        worker.process_job(job)
+    assert runner.calls == []
+
+
+def test_process_job_raises_job_cancelled_mid_run_and_skips_complete(tmp_path):
+    from worker.tts.worker import TTSWorker, JobCancelled
+
+    redis_fixture = _cancel_fake_redis(flag_set=False)
+    http = _fake_http_for_cancel()
+
+    class CancelDuringRunner(StubRunner):
+        def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
+            redis_fixture.flag = True  # cancel arrives while the recipe runs
+            cancel_check()  # propagate the cancel, as the polling loop would
+
+    runner = CancelDuringRunner(code=0)
+    settings = {
+        "node_id": "test-node",
+        "coordinator_url": "http://coordinator:8000/api/v1",
+        "api_key": "key",
+        "redis_host": "localhost",
+        "redis_port": 6379,
+        "storage_root": str(tmp_path),
+        "output_prefix": str(tmp_path / "out") + "/",
+    }
+    worker = TTSWorker(settings, runner=runner, http=http, redis_client=redis_fixture)
+
+    job = {
+        "job_id": "test-job",
+        "package_url": "file://" + str(tmp_path) + "/",
+        "voice_recipe": {"image": "test:latest"},
+        "performance_style": "neutral",
+    }
+    with pytest.raises(JobCancelled):
+        worker.process_job(job)
+    assert not any("complete" in c["url"] for c in http.calls)
+
+
+def test_run_loop_stops_on_job_cancelled_without_fail_post(monkeypatch, tmp_path):
+    from worker.tts.worker import TTSWorker, JobCancelled
+
+    class FakeRedis:
+        def exists(self, key):
+            return 0
+
+        def blmove(self, *args, **kwargs):
+            return json.dumps({
+                "job_id": "j1", "type": "convert", "package_url": "file:///pkg/",
+                "input_url": "file:///pkg/",
+            })
+
+        def hset(self, *a, **k):
+            return 1
+
+        def hdel(self, *a, **k):
+            return 1
+
+        def lrem(self, *a, **k):
+            return 0
+
+        def delete(self, *a, **k):
+            return 1
+
+        def set(self, *a, **k):
+            return True
+
+        def exists(self, *a, **k):
+            return 0
+
+    class FakeHttp:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.calls.append({"url": url, "json": json})
+
+            class _Resp:
+                status_code = 200
+                text = "{}"
+
+                def json(self):
+                    return {"job": {"job_id": "j1", "status": "submitted"}, "claim_token": "tok-coord"}
+
+                def raise_for_status(self):
+                    pass
+
+            return _Resp()
+
+        def delete(self, url, headers=None):
+            self.calls.append({"url": url})
+            return type("R", (), {"raise_for_status": lambda self=None: None})()
+
+    redis = FakeRedis()
+    http = FakeHttp()
+    worker = TTSWorker(
+        {"node_id": "n", "coordinator_url": "http://c:8000/api/v1", "api_key": "k",
+         "redis_host": "localhost", "redis_port": 6379},
+        runner=StubRunner(), http=http, redis_client=redis,
+    )
+
+    def _raise_cancelled(job):
+        raise JobCancelled("j1")
+
+    monkeypatch.setattr(worker, "process_job", _raise_cancelled)
+    worker.run(max_jobs=1)
+
+    fails = [c for c in http.calls if "/fail" in c["url"]]
+    assert fails == [], f"cancelled jobs must not post /fail: {fails}"
+
+
+def test_docker_runner_cancels_container_promptly(monkeypatch):
+    monkeypatch.setenv("GPU_DEVICE", "1")
+    from requests.exceptions import ReadTimeout
+    from worker.tts import worker as tts_worker
+    from worker.tts.worker import DockerRecipeRunner, JobCancelled
+
+    class FakeContainer:
+        def __init__(self):
+            self.killed = False
+            self.removed = False
+
+        def wait(self, timeout=None):
+            raise ReadTimeout()
+
+        def kill(self):
+            self.killed = True
+
+        def remove(self, force=False):
+            self.removed = True
+
+    class FakeClient:
+        def __init__(self, container):
+            self.container = container
+
+        @property
+        def containers(self):
+            outer = self
+
+            class _Containers:
+                def run(self, **kwargs):
+                    return outer.container
+
+            return _Containers()
+
+    container = FakeContainer()
+    runner = DockerRecipeRunner.__new__(DockerRecipeRunner)
+    runner.client = FakeClient(container)
+
+    def cancel_check():
+        raise JobCancelled("test-job")
+
+    with pytest.raises(JobCancelled):
+        runner.run("img", "in", "out", {}, cancel_check=cancel_check)
+    assert container.killed
+    assert container.removed
