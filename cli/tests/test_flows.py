@@ -135,6 +135,10 @@ def _update_source_tree(tmp_path: Path) -> Path:
     (tmp_path / "worker").mkdir()
     (tmp_path / "worker" / "__init__.py").write_text("")
     (tmp_path / "worker" / "prep.py").write_text("PREP = 'new'\n")
+    # #126: the shared package-contract module ships beside coordinator/ and worker/.
+    (tmp_path / "package_contract").mkdir()
+    (tmp_path / "package_contract" / "__init__.py").write_text("")
+    (tmp_path / "package_contract" / "contract.py").write_text("CONTRACT = 'new'\n")
     (tmp_path / "recipe").mkdir()
     (tmp_path / "recipe" / "voice.txt").write_text("voice\n")
     (tmp_path / "recipe" / "voices").mkdir()
@@ -272,6 +276,56 @@ def test_update_node_syncs_restarts_and_keeps_operator_config(monkeypatch, tmp_p
     assert host.restarts == [unit]
     assert any("node updated" in line for line in messages)
     assert any("heartbeat" in line for line in messages)
+
+
+def test_update_coordinator_syncs_package_contract_for_image_build(monkeypatch, tmp_path):
+    # #126: coordinator.Dockerfile COPYs package_contract (admission imports
+    # it); the installed compose builds with context = the prefix, so the
+    # update must sync the tree into the prefix, not just coordinator/.
+    host = MemoryHost()
+    install_coordinator(host, coordinator_state(), [])
+    prefix = linux_paths()["coordinator_prefix"]
+    monkeypatch.setattr(flows, "_git_revision", lambda cwd: "rev" + "a" * 40)
+    calls: list = []
+    monkeypatch.setattr(
+        flows, "_run",
+        _fake_docker_run(calls, container_image="sha256:" + "a" * 64, built_image="a" * 64),
+    )
+    result = update_role(host, str(_update_source_tree(tmp_path)), "coordinator", [])
+    assert result["code"] == EXIT_OK
+    assert host.read(prefix + "/package_contract/contract.py") == "CONTRACT = 'new'\n"
+
+
+def test_update_node_syncs_package_contract(monkeypatch, tmp_path):
+    # #126: worker-prep.Dockerfile COPYs package_contract (the prep worker
+    # imports build_manifest); build-images.sh builds with CONTEXT = the
+    # prefix, so the node update must sync the tree there too.
+    host = MemoryHost(ips=["10.0.0.5"])
+    install_node(host, node_state(), FakeApi(), [])
+    prefix = linux_paths()["node_prefix"]
+    monkeypatch.setattr(flows, "_git_revision", lambda cwd: "rev" + "a" * 40)
+    calls: list = []
+    monkeypatch.setattr(
+        flows, "_run",
+        _fake_docker_run(calls, container_image="sha256:" + "a" * 64, built_image="a" * 64),
+    )
+    result = update_role(host, str(_update_source_tree(tmp_path)), "node", [])
+    assert result["code"] == EXIT_OK
+    assert host.read(prefix + "/package_contract/contract.py") == "CONTRACT = 'new'\n"
+
+
+def test_install_syncs_package_contract_for_both_roles():
+    # #126: fresh installs must carry package_contract as well — the
+    # coordinator image imports it (admission gate) and the prep worker
+    # imports it (manifest build). Uses the real repo root via _repo_root().
+    coord = MemoryHost()
+    install_coordinator(coord, coordinator_state(), [])
+    cprefix = linux_paths()["coordinator_prefix"]
+    assert cprefix + "/package_contract/contract.py" in coord.files
+    node = MemoryHost(ips=["10.0.0.5"])
+    install_node(node, node_state(), FakeApi(), [])
+    nprefix = linux_paths()["node_prefix"]
+    assert nprefix + "/package_contract/contract.py" in node.files
 
 
 def test_update_node_reports_a_unit_restart_failure(monkeypatch, tmp_path):

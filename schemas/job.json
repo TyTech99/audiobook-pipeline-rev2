@@ -2,19 +2,24 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Job Submission",
   "type": "object",
-  "required": ["type", "input_format", "input_url"],
+  "required": ["type"],
   "properties": {
     "type": {
       "type": "string",
       "enum": ["prep", "convert"]
     },
+    "prep_job_id": {
+      "type": "string",
+      "description": "Convert only (#126): the completed prep job whose package is converted. The package is admission-validated (manifest version, quality profile, artifact completeness, checksum integrity, semantic cross-references) before the job is queued."
+    },
     "input_format": {
       "type": "string",
-      "enum": ["pdf", "epub"]
+      "enum": ["pdf", "epub"],
+      "description": "Prep only: source format."
     },
     "input_url": {
       "type": "string",
-      "description": "file:// URL or absolute path. For convert jobs, this is the package_url from the prep job."
+      "description": "Prep only: file:// URL or absolute path to the source document."
     },
     "metadata": {
       "type": "object",
@@ -30,6 +35,11 @@
           "description": "Internet Archive item identifier. When present on a prep job, the worker fetches the item's ABBYY XML derivative (sha1-verified against the manifest and the input PDF) and annotates the word-level declaration with the recognizing engine's own per-word confidence and flags (#81 phase 1)."
         }
       }
+    },
+    "page_range": {
+      "type": "array",
+      "items": { "type": "integer" },
+      "description": "Optional 1-based inclusive page range [start, end] for PDF processing."
     }
   }
 }

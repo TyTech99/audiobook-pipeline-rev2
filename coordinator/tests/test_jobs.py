@@ -5,6 +5,7 @@ pytestmark = pytest.mark.usefixtures("clean_db")
 OP = {"Authorization": "Bearer operator-secret"}
 
 from coordinator.services.jobs import PREP_QUEUE, CONVERT_QUEUE
+from test_admission import insert_prep_job, write_package
 
 
 def test_submit_prep_job_creates_record_and_queue_message(app, sql):
@@ -85,14 +86,16 @@ def test_submit_prep_job_invalid_page_range(app, sql):
     assert "page_range" in body["error"]["message"]
 
 
-def test_submit_convert_job(app, sql):
+def test_submit_convert_job(app, sql, tmp_path):
+    pkg = write_package(tmp_path / "convert-pkg")
+    prep_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    insert_prep_job(sql, prep_id, f"file://{pkg}/")
     response = app.post(
         "/api/v1/jobs",
         headers=OP,
         json={
             "type": "convert",
-            "input_format": "epub",
-            "input_url": "file:///var/lib/audiobook/packages/prep-id/",
+            "prep_job_id": prep_id,
             "metadata": {"performance_style": "neutral"},
         },
     )
@@ -102,27 +105,29 @@ def test_submit_convert_job(app, sql):
     job_id = body["job_id"]
 
     rows = sql("SELECT * FROM jobs WHERE job_id = %s", (job_id,))
-    assert rows[0]["package_url"] == "file:///var/lib/audiobook/packages/prep-id/"
-    assert rows[0]["input_url"] == "file:///var/lib/audiobook/packages/prep-id/"
+    assert rows[0]["package_url"] == f"file://{pkg}/"
+    assert rows[0]["input_url"] == f"file://{pkg}/"
 
     redis_client = app.app.state.redis
     assert redis_client.llen(CONVERT_QUEUE) == 1
     import json
 
     msg = json.loads(redis_client.lpop(CONVERT_QUEUE))
-    assert msg["package_url"] == "file:///var/lib/audiobook/packages/prep-id/"
+    assert msg["package_url"] == f"file://{pkg}/"
     assert msg["input_url"] == msg["package_url"]
     assert msg["performance_style"] == "neutral"
 
 
-def test_complete_convert_job_from_submitted(app, sql):
+def test_complete_convert_job_from_submitted(app, sql, tmp_path):
+    pkg = write_package(tmp_path / "convert-pkg-2")
+    prep_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    insert_prep_job(sql, prep_id, f"file://{pkg}/")
     created = app.post(
         "/api/v1/jobs",
         headers=OP,
         json={
             "type": "convert",
-            "input_format": "epub",
-            "input_url": "file:///var/lib/audiobook/packages/p1/",
+            "prep_job_id": prep_id,
             "metadata": {},
         },
     )

@@ -1,6 +1,8 @@
 FROM python:3.11-slim
 WORKDIR /opt/audiobook
 COPY coordinator /opt/audiobook/coordinator
+# #126: shared package-contract module (admission gate imports it).
+COPY package_contract /opt/audiobook/package_contract
 COPY config/coordinator.yaml /opt/audiobook/config/coordinator.yaml
 RUN pip install --no-cache-dir -r /opt/audiobook/coordinator/requirements.txt
 ENV PYTHONPATH=/opt/audiobook

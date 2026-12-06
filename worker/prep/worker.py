@@ -13,6 +13,7 @@ import uuid
 import httpx
 import redis
 
+from package_contract import build_manifest
 from worker.common.llm_client import llm_settings_from_mapping
 from worker.common.settings import flatten_worker_settings
 from worker.common.storage import download_bytes, upload_package_dir
@@ -549,37 +550,6 @@ class PrepWorker:
         )
 
         package = {
-            "manifest": {
-                "package_id": str(uuid.uuid4()),
-                "job_id": job_id,
-                "version": "1.0",
-                "source": {"format": input_format, "url": input_url, "page_count": doc["total_pages"]},
-                "book": {"title": title, "author": author, "language": language},
-                "cover": {"source": cover_source},
-                "statistics": {
-                    "total_pages": doc["total_pages"],
-                    "kept_pages": ledger["summary"]["kept"],
-                    "skipped_pages": ledger["summary"]["skipped"],
-                    "total_segments": script["metadata"]["total_segments"],
-                    "total_chapters": script["metadata"]["total_chapters"],
-                    "word_count": script["metadata"]["estimated_word_count"],
-                    "cleanup_fidelity": {
-                        "changes_kept": fidelity["changes_kept"],
-                        "changes_reverted": fidelity["changes_reverted"],
-                        "low_conf_word_sites": fidelity["low_conf_word_sites"],
-                        "declared_word_sites": fidelity["declared_word_sites"],
-                        "fragment_completions_applied": fidelity["fragment_completions_applied"],
-                        "joined_words_applied": fidelity["joined_words_applied"],
-                        "engine_flagged_sites": fidelity["engine_flagged_sites"],
-                        "unattributed_changes": fidelity["unattributed_changes"],
-                    },
-                },
-                "validation": {
-                    "page_parity": True,
-                    "epub_valid": True,
-                    "script_valid": True,
-                },
-            },
             "epub": epub_data,
             "script": script,
             "page_ledger": ledger,
@@ -603,11 +573,40 @@ class PrepWorker:
             "cleanup-log.json": json.dumps(package["cleanup_log"]),
             "fidelity-report.json": json.dumps(package["fidelity"]),
             "ocr-quality.json": json.dumps(package["ocr_quality_pages"]),
-            "manifest.json": json.dumps(package["manifest"]),
             "cover.jpg": package["cover"],
         }
         if package["abbyy_quality"]:
             package_files["abbyy-quality.json"] = json.dumps(package["abbyy_quality"])
+        # #126 D1: manifest.json is the package-contract manifest — artifact map,
+        # checksums and validation records derived from the files actually written.
+        manifest = build_manifest(
+            job_id,
+            package_files,
+            source={"format": input_format, "url": input_url, "page_count": doc["total_pages"]},
+            book={"title": title, "author": author, "language": language},
+            cover={"source": cover_source},
+            statistics={
+                "total_pages": doc["total_pages"],
+                "kept_pages": ledger["summary"]["kept"],
+                "skipped_pages": ledger["summary"]["skipped"],
+                "total_segments": script["metadata"]["total_segments"],
+                "total_chapters": script["metadata"]["total_chapters"],
+                "word_count": script["metadata"]["estimated_word_count"],
+                "cleanup_fidelity": {
+                    "changes_kept": fidelity["changes_kept"],
+                    "changes_reverted": fidelity["changes_reverted"],
+                    "low_conf_word_sites": fidelity["low_conf_word_sites"],
+                    "declared_word_sites": fidelity["declared_word_sites"],
+                    "fragment_completions_applied": fidelity["fragment_completions_applied"],
+                    "joined_words_applied": fidelity["joined_words_applied"],
+                    "engine_flagged_sites": fidelity["engine_flagged_sites"],
+                    "unattributed_changes": fidelity["unattributed_changes"],
+                },
+            },
+            validation={"page_parity": True, "epub_valid": True, "script_valid": True},
+        )
+        package_files["manifest.json"] = json.dumps(manifest)
+        package["manifest"] = manifest
         package_url = upload_package_dir(
             output_prefix,
             package_files,
