@@ -1,11 +1,19 @@
 # Voice Recipes (`recipe/`)
 
-A **voice recipe** is a self-contained bundle that defines everything needed to
-produce a finished audiobook for one specific voice: the TTS engine and its
-pinned model weights, the engine's declared capabilities, the performance
-styles, the LLM annotation contract, the audio mastering chain, and the retail
-packaging. In this repo a recipe is also a Docker image — the TTS worker runs
-it as a container that turns a book package into a finished audiobook package.
+A **voice recipe** defines one narrator: the TTS engine and its pinned model
+weights, the reference voice, the performance styles, and the annotation
+contract that turns the author's intent into delivery. Its scope runs from
+the author's intent to narrator execution — the things that make great
+narration happen — and then it plugs into the rest of the pipeline.
+
+In this repo a recipe is also a Docker image: the TTS worker runs it as the
+narration stage of a convert job — book package mounted read-only at `/input`,
+audiobook package written to `/output`. The container executes the whole
+convert flow, but only the narration layer is recipe-specific. The ACX
+mastering chain and the retail packaging it runs are pipeline-standard
+components, identical across recipes; they ride along in the recipe image
+because the convert stage is fully containerized (see the Recipe scope
+section below).
 
 Two recipes ship today, plus the shared library every recipe image carries:
 
@@ -19,6 +27,33 @@ This README is written for both humans and agents. It explains what a recipe
 is, why the pipeline is organized around them, and the narration-industry
 terms needed to create a recipe that performs like a human-class narrator
 instead of a flat text-to-speech read.
+
+The goal every recipe serves is **reproducing the author's intent**: the
+audiobook must sound like the author reading their own work aloud — their
+words, their intent, their pronunciations. That is the operator's locked
+principle "the narration is the author's reading" (docs/PRINCIPLES.md,
+wording locked 2026-11-19), and it cuts both ways: a recipe may never change
+what is read, and it may never deliver a flat read that loses how the author
+meant it. The recipe's scope is exactly the gap between those two duties —
+author's intent to narrator execution.
+
+## Recipe scope: intent to narrator execution
+
+The concept is deliberately narrow. What makes a recipe a recipe is the
+narration; the delivery machinery around it belongs to the pipeline.
+
+| Recipe-specific (the narration) | Pipeline-standard (the delivery — not recipe identity) |
+|---|---|
+| The engine + pinned model weights (`model:`, the Dockerfile) | The ACX mastering chain (`mastering-chain.yaml` — identical in both shipped recipes) |
+| The reference voice (`voices/`, `tts.voice`) | Retail packaging (`packaging.yaml` — per docs/data-models/audiobook-package.md) |
+| Performance styles (`styles/`, `recipe.yaml styles:`) | M4B/MP3 container parameters, chapter marker styles |
+| The annotation contract (`engine/capabilities.yaml`) | Opening/closing credits, retail sample |
+| TTS performance knobs: pacing, emotion channels, priming, seed | QC thresholds and `qc-report.json` |
+
+The boundary is what makes the plug work: swapping an engine or a voice means
+writing a new recipe, while the delivery standard changes once at the
+pipeline level and applies to every recipe at the same time. The recipe hands
+the pipeline narration that can pass the pipeline's own gates.
 
 ## Where a recipe sits in the pipeline
 
@@ -60,41 +95,54 @@ Inside the container, `run.py` runs four stages in order:
 2. **TTS generation** — zero-shot voice cloning from the recipe's reference
    clip, one chunk per call, chapters in parallel and chunks serial inside a
    chapter.
-3. **Mastering** — an FFmpeg chain (loudnorm, resample, mono) to ACX targets,
-   measured and gated by QC thresholds.
-4. **Packaging** — M4B assembly, per-chapter MP3s, credits, retail sample,
-   metadata, QC report.
+3. **Mastering** — the pipeline-standard ACX chain (loudnorm, resample,
+   mono; identical across recipes), measured and gated by QC thresholds.
+4. **Packaging** — the pipeline-standard retail package: M4B assembly,
+   per-chapter MP3s, credits, retail sample, metadata, QC report.
 
-Output layout under `/output`: `m4b/audiobook.m4b`, `mp3/chapter-NNN.mp3` with
-`opening-credits.mp3`, `closing-credits.mp3`, `retail-sample.mp3`,
-`metadata.json`, `qc-report.json`.
+Output layout under `/output` (the pipeline's standard audiobook package):
+`m4b/audiobook.m4b`, `mp3/chapter-NNN.mp3` with `opening-credits.mp3`,
+`closing-credits.mp3`, `retail-sample.mp3`, `metadata.json`, `qc-report.json`.
+
+That is the whole plug: the pipeline hands the recipe a voice-agnostic book
+package and a performance style; the recipe hands back narration that passes
+the pipeline's delivery gates.
 
 ## Why recipes matter
 
 1. **The recipe is the pluggable voice layer.** Prep is voice-agnostic on
    purpose (ADR-004, voice-agnostic prep): the narrator script carries no
    voice- or engine-specific markup. Everything voice-specific — engine,
-   weights, styles, chunking, mastering, packaging — lives inside the recipe.
+   weights, styles, chunking, performance knobs — lives inside the recipe.
    Swapping or adding an engine means adding a recipe, not touching prep.
 2. **Reproducibility.** Every take-defining choice is pinned inside the
    recipe: the model revision (downloaded via `snapshot_download` at a pinned
-   SHA), the Docker image, the chunk size, the mastering chain, the packaging
-   parameters, and a fixed seed that is re-applied before every inference
-   call (an advancing RNG rotates the sampled speaker mid-take). The goal
-   stated in the schema doc: any worker meeting `min_hardware` produces
-   identical output for the same input + recipe.
-3. **Fidelity to the author.** The recipe must not change what is read.
-   "Not one of the author's words can be changed. Not one." The clean script
-   is the single text authority; annotations are metadata keyed by segment ID,
-   never a second copy of the text; each LLM-returned chunk is validated
-   word-exact against the source and rejected and retried on mismatch;
-   undeclared markup is dropped and counted, never spoken. This is the
+   SHA), the Docker image, the chunk size, the performance knobs, and a fixed
+   seed that is re-applied before every inference call (an advancing RNG
+   rotates the sampled speaker mid-take). The goal stated in the schema doc:
+   any worker meeting `min_hardware` produces identical output for the same
+   input + recipe.
+3. **Fidelity to the author's words.** The recipe must not change what is
+   read. "Not one of the author's words can be changed. Not one." The clean
+   script is the single text authority; annotations are metadata keyed by
+   segment ID, never a second copy of the text; each LLM-returned chunk is
+   validated word-exact against the source and rejected and retried on
+   mismatch; undeclared markup is dropped and counted, never spoken.
+4. **Reproducing the author's intent.** Reading the right words is only half
+   the contract. The recipe's whole performance apparatus — style prompts,
+   the annotation contract's cues, pacing and pronunciation — exists to
+   deliver the words *as the author meant them*, so the audiobook sounds like
+   the author reading their own work aloud. Intent is served through
+   delivery alone: cues never reach the EPUB, and anything that would change
+   the spoken text belongs to prep, never to the recipe. This is the
    enforced form of the operator's principles: *accurate narration is the
    end goal*, and *the narration is the author's reading*.
-4. **Retail-grade output.** A recipe does not end at "audio exists." It
-   masters to the ACX spec and packages an ACX-compliant audiobook package
+5. **Retail-grade output, via the pipeline's standard.** A recipe does not
+   end at "audio exists," but the delivery bar is not the recipe's to invent:
+   it masters to the ACX spec and packages the standard audiobook package
    (M4B for playback, per-chapter CBR MP3 for platform submission, credits,
-   retail sample, QC report) — distribution-ready, not a raw render.
+   retail sample, QC report) with the same chain every other recipe uses —
+   distribution-ready, not a raw render.
 
 ## Anatomy of a recipe (as-built)
 
@@ -107,13 +155,13 @@ recipe/<name>/
 ├── voices/                  ← Reference voice clip(s) + verbatim transcript(s)
 │   ├── <voice>.wav
 │   └── <voice>.wav.transcript.txt
-├── engine/
-│   ├── capabilities.yaml    ← Engine capabilities + the annotation contract the system reads
-│   ├── markup-examples.md   ← This engine's markup, with evidence
-│   └── annotation-prompt.j2 ← LLM annotation prompt template
-├── styles/                  ← Performance style prompts (one .j2 per style)
-├── mastering-chain.yaml     ← FFmpeg chain + QC thresholds
-├── packaging.yaml           ← M4B/MP3 container parameters, metadata, output layout
+├── engine/                  ← RECIPE-SPECIFIC: engine capabilities + the annotation contract
+│   ├── capabilities.yaml
+│   ├── markup-examples.md
+│   └── annotation-prompt.j2
+├── styles/                  ← RECIPE-SPECIFIC: performance style prompts (one .j2 per style)
+├── mastering-chain.yaml     ← PIPELINE-STANDARD: ACX chain, identical across recipes
+├── packaging.yaml           ← PIPELINE-STANDARD: retail packaging (audiobook-package spec)
 ├── tests/                   ← Pure-helper unit tests (no engine install required)
 └── image                    ← Built from deploy/recipe-<name>.Dockerfile
 ```
@@ -128,9 +176,13 @@ recipe/<name>/
 | `engine` | Paths to capabilities, markup examples, annotation prompt; chunk strategy |
 | `styles` | Named performance styles (name, description, prompt template) |
 | `tts` | Sample rate, voice clip, seed, chunk size, seam overlap, pacing and emotion knobs, engine flags |
-| `mastering` | Target loudness, peak ceiling, noise floor, room tone head/tail |
-| `packaging` | Formats (M4B/MP3), codecs, chapter marker style, metadata, cover art |
+| `mastering` | Pipeline-standard delivery block: target loudness, peak ceiling, noise floor, room tone |
+| `packaging` | Pipeline-standard delivery block: formats, codecs, chapter marker style, metadata, cover art |
 | `image` | Image name/tag and the `deploy/` Dockerfile that builds it |
+
+The narration blocks (`model`, `engine`, `styles`, `tts`) are the recipe;
+`mastering` and `packaging` are the pipeline-standard delivery blocks —
+inherited from the pipeline's spec, not authored per recipe.
 
 Field-by-field tables for the schema live in
 [docs/data-models/voice-recipe.md](../docs/data-models/voice-recipe.md);
@@ -161,17 +213,28 @@ definition:
    the fixed output layout (`m4b/audiobook.m4b`, `mp3/`, credits, retail
    sample, `metadata.json`, `qc-report.json`).
 
+On the scope boundary: `annotation.py`, `annotate_exec.py`, and `text.py`
+serve the narration side; `audio.py` and `pkg.py` carry the
+pipeline-standard delivery side — one mastering/packaging definition shared
+by every recipe, which is exactly why it is not recipe-specific.
+
 ## Industry terms for a human-class narrator recipe
 
 ACX — Amazon's audiobook distribution marketplace (Audible's submission path)
-— publishes the audio submission requirements retail audiobooks must pass
-(RMS, peak, noise floor, file format, room tone, credits, retail sample).
+— publishes the audio submission requirements retail audiobooks must pass.
 Those requirements are written for human narrators — ACX requires human
 narration unless it authorizes otherwise — so the practical bar for a
 synthetic narrator is a performance that stands with a competent human read:
-one consistent voice for the whole book, human prosody, and retail-standard
-mastering. The terms below are the working vocabulary for getting there; each
-is grounded in where it lives in this repo.
+one consistent voice for the whole book and human prosody. The terms below
+are the working vocabulary for getting there; each is grounded in where it
+lives in this repo. The narration terms are recipe scope; the delivery terms
+(ACX, packaging) are the pipeline's bar, included as context.
+
+### Reproducing the author's intent
+
+| Term | Meaning | In the recipe |
+|---|---|---|
+| **the author's reading** | The operator's locked bar (docs/PRINCIPLES.md, principle 3): the audiobook must sound like the author reading their own work aloud — their words, their intent, their pronunciations. Intent is reproduced through delivery — style, prosody, pacing, pronunciation — never by editing what is read | The purpose of the whole performance layer below: styles and annotation cues steer delivery, and the clean script is never edited to chase it |
 
 ### The voice
 
@@ -200,15 +263,21 @@ recipes: a licensed or public-domain reference, transcript on file.
 | **inline tags** | Engine-native in-text tokens interpreted, not spoken (`[breath]`, `[laughter]` on CosyVoice). IndexTTS-2.5 has none — any bracket would be read aloud, so its contract declares an empty vocabulary and the prompt forbids brackets | `annotation_contract.inline_tags`; `engine/markup-examples.md` |
 | **instruct channel** | Natural-language delivery direction attached to the synthesis call (CosyVoice `inference_instruct2`: `You are a helpful assistant. <direction><|endofprompt|>`). Trained on SHORT directions — CosyVoice allows ≤ 12 words, IndexTTS ≤ 8; long comma-spliced instructs leak into the narration | `annotation_contract.instruct_channel`; the style templates are the instruct text on CosyVoice |
 | **emotion channels** | IndexTTS-2.5 steers expression through three disentangled-from-timbre channels: `emo_text` (short natural-language emotion phrase, translated by the bundled QwenEmotion 0.6B), `emo_vector` (8 floats: happy, angry, sad, afraid, disgusted, melancholic, surprised, calm), `emo_audio` (a separate emotion-reference recording). `emo_alpha` (0–1) is the conditioning-strength knob | `recipe.yaml tts.emotion_mode`, `emotion_vector`, `emo_alpha`; `engine/capabilities.yaml emotion` |
+| **cross-speaker style transfer** | Synthesizing speech that keeps the target speaker's timbre while performing the speaking style of a different source speaker — "speech samples that are perceived to have the identity of a target speaker and the speaking style of a supporting speaker" (Raitio & Sainio 2022). Speaking style is how speech is expressed — "in reading, chat, story-telling style, or in some emotional state such as happy and sad" (Pan & He 2021). It requires style/prosody disentangled from timbre, and its classic failure is **speaker leakage**: synthetic speech takes on the source speaker's voice identity rather than the target's. A narration-side engine capability, so it is recipe scope — declare it honestly per engine | IndexTTS-2.5 performs a bounded form of it: `emo_audio` transfers emotion from a separate emotion-reference recording, disentangled from timbre, scaled by `emo_alpha`. CosyVoice does not support it — timbre comes from the reference clip and style is steered descriptively via the instruct channel |
 | **prosody** | The music of speech — pacing, pauses, pitch contour, emphasis. Controlled per engine via punctuation rules, inline tags, or the instruct channel; never by silently editing the author's text | `engine/capabilities.yaml prosody_control`, `annotation_contract.punctuation_rules` |
 | **pacing** | How fast or slow the narration moves. Engine speed knobs have OPPOSITE semantics: CosyVoice `speed` scales rendered duration (0.9 = slower); IndexTTS `duration_factor` is inverted (>1 slows, <1 speeds) | `tts.speed` vs `tts.duration_factor` comments |
 | **priming / tone priming** | Keeping tone continuous across chunk seams by priming each chunk after a chapter's first from the previous chunk's tail (rolling-reference tone priming, #115); each chapter resets to the canonical reference clip. IndexTTS verdict (#119): chained engine-output references drift the voice within ~4 hops — canonical clip every chunk instead | `tts.priming`, `priming_tail_ms`; `RECIPE_PRIMING=0` kills it |
 | **emotional reset point** | A boundary where performance state resets — chapters. Chapters annotate and synthesize in parallel; chunks within a chapter run serially with state passing | `common/annotate_exec.py`; both `run.py` docstrings |
 | **seam / crossfade** | The join between two chunks, blended by a short overlap (`overlap_ms`, 200 ms in both recipes); IndexTTS also turns chunk joins into deliberate reader pauses (`seam_pause_ms`) | `tts.overlap_ms`, `tts.seam_pause_ms` |
 
-### Mastering and the ACX bar
+### The delivery bar the pipeline enforces (ACX)
 
-| Term | Meaning | In the recipe |
+Not recipe vocabulary: these are the pipeline-standard gates every recipe's
+narration must pass — the mastering chain is identical across recipes. They
+are defined here because a human-class narrator has to clear them; the
+recipe's job ends at narration that does.
+
+| Term | Meaning | Where it is set (pipeline-standard) |
 |---|---|---|
 | **mastering** | Post-TTS audio processing: loudness normalization, peak limiting, resampling, channel format — applied with FFmpeg before packaging | `mastering-chain.yaml`; `recipe.yaml mastering` |
 | **ACX** | Amazon's audiobook distribution marketplace; its published audio submission requirements are the retail bar (table below) | `mastering-chain.yaml` QC thresholds; `packaging.yaml` |
@@ -219,9 +288,9 @@ recipes: a licensed or public-domain reference, transcript on file.
 | **room tone** | Deliberate silence framing every chapter — 1–5 s at the head and tail, per the ACX file spec | `mastering.room_tone_ms.head/tail` |
 | **QC** | Measured verification after mastering: loudness within tolerance, peak, noise floor, minimum duration; chapters that fail are rejected | `mastering-chain.yaml qc`; `qc-report.json` |
 
-The ACX numbers a recipe is built against:
+The ACX numbers the pipeline enforces on every recipe's output:
 
-| ACX requirement | Value | Where the recipe enforces it |
+| ACX requirement | Value | Where it is enforced (pipeline-standard) |
 |---|---|---|
 | RMS loudness | −23 dB to −18 dB | `loudnorm I` (−16 / −18 LUFS targets) |
 | Peak level | ≤ −3 dB | `loudnorm TP`, `qc.max_true_peak_db: -3.0` |
@@ -231,9 +300,14 @@ The ACX numbers a recipe is built against:
 | Credits | Opening and closing credits as separate files | `mp3/opening-credits.mp3`, `mp3/closing-credits.mp3` |
 | Retail sample | 5 minutes or less, taken from the audiobook | `mp3/retail-sample.mp3` |
 
-### Retail packaging
+### Retail packaging (the pipeline's output spec)
 
-| Term | Meaning | In the recipe |
+The M4B/MP3 package is the pipeline's delivery format, defined in
+docs/data-models/audiobook-package.md — not recipe identity. The recipe
+container assembles it; the formats, credits, and retail sample are the
+pipeline's spec.
+
+| Term | Meaning | Where it is set (pipeline-standard) |
 |---|---|---|
 | **M4B** | The audiobook container: MPEG-4 with `ftyp` brand `M4B `, `stik=2` (Apple's audiobook flag — resume position, chapter navigation, files under Books), embedded cover art, metadata | `packaging.yaml m4b`; built by `common/pkg.py` |
 | **chapter markers** | Embedded chapter navigation. Two styles: QuickTime chapter track (Apple Books) and Nero `chpl` atom (VLC/Android); the audiobook-package spec mandates both, per-recipe config chooses | `packaging.yaml chapters.style` (`quicktime` / `nero` / `both`) |
@@ -264,17 +338,24 @@ The ACX numbers a recipe is built against:
 6. **Write styles as delivery direction**, not scene lists: tone, mood,
    register, pacing, punctuation guidance. Keep instruct directions inside
    the engine's trained length (≤ 12 words CosyVoice, ≤ 8 IndexTTS).
-7. **Master to ACX** (loudness in band, peak ≤ −3 dBTP, noise floor ≤ −60 dB,
-   room tone 1–5 s) and let the QC thresholds reject what misses.
-8. **Package for retail**: M4B with both chapter marker styles, 192 kbps CBR
-   mono 44.1 kHz MP3s, credits, retail sample, metadata, QC report.
+7. **Inherit the delivery chain, don't author it.** `mastering-chain.yaml`
+   and `packaging.yaml` are pipeline-standard: the ACX chain is identical
+   across recipes and the packaging follows
+   docs/data-models/audiobook-package.md. Copy them from an existing recipe
+   and leave the pipeline's bar alone.
+8. **Let the QC gates judge the narration.** The inherited thresholds —
+   loudness in band, peak ≤ −3 dBTP, noise floor ≤ −60 dB, room tone 1–5 s —
+   reject what misses. Fix the narration, not the bar.
 9. **Add pure-helper tests** under `tests/` (no engine install required) and
    run the shared suite too: `recipe/common/tests` bootstraps its import path
    via its `conftest.py`.
-10. **Keep the author's text intact.** Annotations are metadata keyed by
-    segment ID; the clean script is the single text authority; word-exact
-    validation rejects and retries any LLM drift. If a change to the spoken
-    text seems necessary, that is prep-stage work, never recipe work.
+10. **Serve the author's intent, never rewrite it.** Annotations are
+    metadata keyed by segment ID; the clean script is the single text
+    authority; word-exact validation rejects and retries any LLM drift.
+    Styles, cues, pacing, and pronunciation shape *how* the words are
+    delivered — the goal is the author's reading, not an editor's. If a
+    change to the spoken text seems necessary, that is prep-stage work,
+    never recipe work.
 
 Build and test (from the repo root — the Dockerfiles `COPY recipe/...`):
 
@@ -297,10 +378,12 @@ new performance style), PATCH for a fix with no audible change.
 ## Further reading
 
 1. [docs/data-models/voice-recipe.md](../docs/data-models/voice-recipe.md) — the voice recipe schema: full field-definition tables, worker execution flow, consistency guarantees, versioning.
-2. [docs/data-models/narrator-script.md](../docs/data-models/narrator-script.md) — the voice-agnostic script a recipe consumes.
-3. [docs/data-models/audiobook-package.md](../docs/data-models/audiobook-package.md) — the audiobook package a recipe produces.
-4. [docs/references/indexTTS-audiobook-guide.md](../docs/references/indexTTS-audiobook-guide.md) and [docs/references/qwenemotion-safe-words.md](../docs/references/qwenemotion-safe-words.md) — engine research the IndexTTS recipe is grounded in.
-5. [docs/references/candidate-annotation-prompt.md](../docs/references/candidate-annotation-prompt.md) — the annotation-prompt design line.
-6. [michael-cosyvoice/README.md](michael-cosyvoice/README.md) — the per-recipe README pattern: engine pins, known limits, build and test.
-7. [docs/architecture/overview.md](../docs/architecture/overview.md) — where the convert stage and recipe containers sit in the system.
-8. ACX audio submission requirements: https://help.acx.com/s/article/what-are-the-acx-audio-submission-requirements
+2. [docs/PRINCIPLES.md](../docs/PRINCIPLES.md) — the operator's principles; principle 3, "the narration is the author's reading", is the intent bar every recipe serves.
+3. [docs/data-models/narrator-script.md](../docs/data-models/narrator-script.md) — the voice-agnostic script a recipe consumes.
+4. [docs/data-models/audiobook-package.md](../docs/data-models/audiobook-package.md) — the pipeline's output spec the recipe container assembles.
+5. [docs/references/indexTTS-audiobook-guide.md](../docs/references/indexTTS-audiobook-guide.md) and [docs/references/qwenemotion-safe-words.md](../docs/references/qwenemotion-safe-words.md) — engine research the IndexTTS recipe is grounded in.
+6. [docs/references/candidate-annotation-prompt.md](../docs/references/candidate-annotation-prompt.md) — the annotation-prompt design line.
+7. [michael-cosyvoice/README.md](michael-cosyvoice/README.md) — the per-recipe README pattern: engine pins, known limits, build and test.
+8. [docs/architecture/overview.md](../docs/architecture/overview.md) — where the convert stage and recipe containers sit in the system.
+9. ACX audio submission requirements: https://help.acx.com/s/article/what-are-the-acx-audio-submission-requirements
+10. Cross-speaker style transfer — Pan & He, "Cross-Speaker Style Transfer with Prosody Bottleneck in Neural Speech Synthesis" (Interspeech 2021): https://www.isca-archive.org/interspeech_2021/pan21d_interspeech.pdf, and Raitio & Sainio, "Cross-speaker style transfer for text-to-speech using data augmentation" (2022): https://arxiv.org/abs/2202.05083
