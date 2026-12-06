@@ -13,6 +13,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+import uuid
 
 import fitz
 import pytest
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from coordinator.config import Settings
 from coordinator.main import create_app
-from package_contract import MANIFEST_VERSION, validate_package_dir
+from package_contract import MANIFEST_VERSION, build_manifest, validate_package_dir
 from worker.prep.worker import PrepWorker
 
 DSN = os.environ.get(
@@ -248,12 +249,76 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
     """Submit a convert job, run it with StubRunner through the node claim flow."""
     import struct
 
-    # Create a fake prep package directory
+    # Create a contract-valid prep package and a completed prep job that
+    # references it (#126: convert is admitted by prep_job_id; the admission
+    # gate validates the package before the job is queued).
     package_dir = tmp_path / "package"
-    package_dir.mkdir()
-    (package_dir / "script.json").write_text(json.dumps({"chapters": []}))
-    (package_dir / "cover.jpg").write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
-    (package_dir / "metadata.json").write_text(json.dumps({"title": "Test", "author": "Test"}))
+    script = {
+        "book_id": "b1",
+        "job_id": "prep-e2e",
+        "title": "Test",
+        "author": "Test",
+        "source_format": "pdf",
+        "source_file": "test.pdf",
+        "language": "en",
+        "chapters": [
+            {
+                "chapter": 1,
+                "title": "Chapter One",
+                "section": "ch1",
+                "source_ref": "pages 1-1",
+                "segments": [
+                    {
+                        "id": "seg-001",
+                        "text": "Body text.",
+                        "source_ref": "page 1",
+                        "content_type": "body_text",
+                    }
+                ],
+            }
+        ],
+        "metadata": {"total_segments": 1, "total_chapters": 1, "estimated_word_count": 2},
+    }
+    ledger = {
+        "source_format": "pdf",
+        "source_file": "test.pdf",
+        "total_pages": 1,
+        "pages": [{"page": 1, "action": "kept", "reason": "body text", "section": "ch1"}],
+        "structure": [{"section": "ch1", "pages": [1]}],
+        "created_at": "2026-12-06T00:00:00Z",
+        "summary": {"total": 1, "kept": 1, "skipped": 0, "skipped_breakdown": {}},
+    }
+    files = {
+        "book.epub": b"PK\x03\x04 fake-epub",
+        "script.json": json.dumps(script),
+        "page-ledger.json": json.dumps(ledger),
+        "cover.jpg": b"\xff\xd8\xff\xe0fake-jpeg",
+        "metadata.json": json.dumps({"title": "Test", "author": "Test"}),
+        "llm-analysis.json": json.dumps({"summary": "ok"}),
+    }
+    manifest = build_manifest("prep-e2e", files, quality_profile="high")
+    files["manifest.json"] = json.dumps(manifest)
+    package_dir.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        (package_dir / name).write_bytes(
+            content.encode() if isinstance(content, str) else content
+        )
+
+    prep_job_id = str(uuid.uuid4())
+    with e2e_app.app.state.pool.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, type, status, input_format, input_url, package_url, metadata,
+                prep, convert, progress, error, retry_count, created_at, updated_at
+            ) VALUES (
+                %s, 'prep', 'prep_complete', 'pdf', 'file:///input/x.pdf', %s, '{}'::jsonb,
+                '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, NULL, 0, now(), now()
+            )
+            """,
+            (prep_job_id, f"file://{package_dir}/"),
+        )
+        conn.commit()
 
     # Invite + commission a convert node. The convert queue requires a GPU
     # declaration (effective_queues drops convert without one).
@@ -264,14 +329,13 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
         gpu={"model": "RTX 4090", "vram_gb": 24},
     )
 
-    # Submit convert job
+    # Submit convert job against the prep job (#126: admitted by prep_job_id)
     response = e2e_app.post(
         "/api/v1/jobs",
         headers=OP,
         json={
             "type": "convert",
-            "input_format": "epub",
-            "input_url": f"file://{package_dir}/",
+            "prep_job_id": prep_job_id,
             "metadata": {},
         },
     )

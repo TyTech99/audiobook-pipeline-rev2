@@ -56,8 +56,16 @@ class WorkerHeartbeatIn(BaseModel):
 
 class JobSubmitIn(BaseModel):
     type: str
-    input_format: str
-    input_url: str
+    prep_job_id: str | None = Field(
+        default=None,
+        description="Convert only (#126): the completed prep job whose package is converted; the package is admission-validated before the job is queued",
+    )
+    input_format: str | None = Field(
+        default=None, description="Prep only: source format (pdf or epub)"
+    )
+    input_url: str | None = Field(
+        default=None, description="Prep only: source file location"
+    )
     metadata: dict = Field(default_factory=dict)
     page_range: list[int] | None = Field(default=None, description="Optional 1-based inclusive page range [start, end] for PDF processing")
 
