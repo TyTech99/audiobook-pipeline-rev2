@@ -3,7 +3,7 @@ import difflib
 import re
 
 from worker.prep import pageparts
-from worker.prep.bookio_old import title_case as _title_case
+from worker.prep.textutils import title_case as _title_case
 # Backmatter exclusion keywords are defined once in page_types.py next to
 # the label table (issue #42); this is the "narration stops here" table.
 from worker.prep.page_types import BACKMATTER_EXCLUSION_RE as BACK_MATTER_RE
