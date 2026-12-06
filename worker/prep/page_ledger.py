@@ -111,6 +111,10 @@ def _build_structure(
     """Build the structure array including frontmatter/backmatter sections."""
     structure = []
 
+    # Chapters carry page numbers (ints), not page dicts; map page -> item
+    # once so both frontmatter and chapter sections can resolve items.
+    item_by_page = {p["page"]: p.get("item", f"page-{p['page']}") for p in pages}
+
     # Add frontmatter sections (in page order)
     fm_by_section: dict[str, list[int]] = {}
     for page_num, section in sorted(fm_sections.items()):
@@ -122,7 +126,7 @@ def _build_structure(
             "title": fm.get_frontmatter_reason(section).title(),
         }
         if item_mode:
-            entry["items"] = [p.get("item", f"page-{n}") for p, n in zip(pages, page_nums) if p["page"] == n]
+            entry["items"] = [item_by_page[n] for n in page_nums if n in item_by_page]
         else:
             entry["pages"] = page_nums
         structure.append(entry)
@@ -135,7 +139,7 @@ def _build_structure(
             "title": ch["title"],
         }
         if item_mode:
-            entry["items"] = [p.get("item", f"page-{p}") for p in ch["pages"]]
+            entry["items"] = [item_by_page[n] for n in ch["pages"] if n in item_by_page]
         else:
             entry["pages"] = ch["pages"]
         structure.append(entry)
