@@ -75,25 +75,8 @@ export DATABASE_URL='postgresql://<user>:<pick>@127.0.0.1:55432/audiobook_test'
 pytest coordinator/tests -q
 ```
 
-**Baseline to expect** (verified at `c27bb52`): 217 collected; 117 passed;
-1 pre-existing failure `test_e2e_convert_job_with_stub_runner` (FakeRedis stub
-lacks `set`/`delete` for the heartbeat thread — harness gap, not yours); 2
-pre-existing collection errors in `recipe/common/tests` (`No module named
-'common'`). Anything beyond that is new breakage.
-
-**Update after #130 (PR #131)**: the recipe/common collection errors and the
-3 `recipe/ggardner-indextts` failures are fixed — `recipe/` is green (89
-tests, any order). `recipe/common/tests/conftest.py` now puts the recipe root
-on sys.path, mirroring the recipe image's `PYTHONPATH=<recipe root>` strata;
-the ggardner fixture no longer pins a literal voice (a swap is a declaration
-edit), and the emotion tests use the module-global `run` binding instead of
-`import run` in test bodies (pytest's collection phase rebinds
-`sys.modules['run']` to whichever recipe imported last — the suite-order
-trap). Remaining known failures on main: 4 ×
-`cli/tests/test_flows.py::test_update_node_*` (b7d938a fixture drift —
-repaired test-only in PR #128, pending merge) and the e2e FakeRedis harness
-gap above. Full suite with test PG+Redis up: 253 collected; 248 passed;
-5 failed (all known).
+**Baseline to expect** (verified at `4f5750d`, QA-certified): the whole-repo
+suite is **350 passed / 0 failed**. Anything beyond that is new breakage.
 
 ## Live deployment — learn it live
 
