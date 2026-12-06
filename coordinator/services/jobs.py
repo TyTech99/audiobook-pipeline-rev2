@@ -191,11 +191,26 @@ def submit_job(conn: Connection, body: dict, settings: Settings, redis_client: r
     job_type = body.get("type")
     if job_type not in ("prep", "convert"):
         raise ApiError(400, "invalid_request", "type must be prep or convert")
-    if not body.get("input_url"):
-        raise ApiError(400, "invalid_request", "input_url is required")
-    # Convert jobs take the prep package path as input_url. The queue message
-    # also carries package_url so TTS workers can download without remapping.
-    package_url = body.get("input_url") if job_type == "convert" else None
+    # #126 D5: convert jobs reference the package by prep_job_id. The admission
+    # gate validates the prep job's package (version, quality profile, artifacts,
+    # checksums, semantics) BEFORE anything is inserted or queued. The queue
+    # message still carries package_url and input_url (same value) so TTS
+    # workers download without remapping.
+    if job_type == "convert":
+        prep_job_id = body.get("prep_job_id")
+        if not prep_job_id:
+            raise ApiError(400, "invalid_request", "convert jobs require prep_job_id")
+        from . import admission  # lazy: admission imports _artifact_dir from this module
+
+        package_url = admission.admit_package(conn, prep_job_id)
+        input_url = package_url
+        input_format = None
+    else:
+        if not body.get("input_url"):
+            raise ApiError(400, "invalid_request", "input_url is required")
+        package_url = None
+        input_url = body.get("input_url")
+        input_format = body.get("input_format")
     metadata = body.get("metadata") or {}
     page_range = body.get("page_range")
     if page_range is not None:
@@ -217,8 +232,8 @@ def submit_job(conn: Connection, body: dict, settings: Settings, redis_client: r
         (
             job_id,
             job_type,
-            body.get("input_format"),
-            body.get("input_url"),
+            input_format,
+            input_url,
             package_url,
             Json(metadata),
             Json({}),
@@ -235,8 +250,8 @@ def submit_job(conn: Connection, body: dict, settings: Settings, redis_client: r
     message = {
         "job_id": str(job_id),
         "type": job_type,
-        "input_format": body.get("input_format"),
-        "input_url": body.get("input_url"),
+        "input_format": input_format,
+        "input_url": input_url,
         "output_prefix": f"file://{root}/{subdir}/{job_id}/",
         "metadata": metadata,
         "created_at": iso(now),

@@ -12,6 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the OCR quality gate measures the share of a page's words found in the
 # language's word list.
 COPY worker /opt/audiobook/worker
+# #126: shared package-contract module (prep worker imports build_manifest).
+COPY package_contract /opt/audiobook/package_contract
 COPY config/worker-prep.yaml /opt/audiobook/config/worker-prep.yaml
 RUN pip install --no-cache-dir -r /opt/audiobook/worker/prep/requirements.txt
 ENV PYTHONPATH=/opt/audiobook

@@ -59,14 +59,14 @@ def _register_worker(client, node_id, key, worker_type, worker_id=None, queues=N
     return response.json()
 
 
-def _submit_job(client, job_type="prep", input_url=None):
-    body = {
-        "type": job_type,
-        "input_format": "pdf" if job_type == "prep" else "epub",
-        "input_url": input_url
-        or ("s3://bucket/in.pdf" if job_type == "prep" else "file:///var/lib/audiobook/packages/p1/"),
-        "metadata": {},
-    }
+def _submit_job(client, job_type="prep", input_url=None, prep_job_id=None):
+    body = {"type": job_type, "metadata": {}}
+    if job_type == "prep":
+        body["input_format"] = "pdf"
+        body["input_url"] = input_url or "s3://bucket/in.pdf"
+    else:
+        # #126: convert jobs are admitted by prep_job_id (package gate).
+        body["prep_job_id"] = prep_job_id
     response = client.post("/api/v1/jobs", headers=OP, json=body)
     assert response.status_code == 201, response.text
     return response.json()["job_id"]
@@ -543,13 +543,20 @@ def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql):
     assert completed.json()["status"] == "prep_complete"
 
 
-def _setup_claimed_convert(app, node_id="convert-node"):
+def _setup_claimed_convert(app, sql, tmp_path, node_id="convert-node"):
     invited = _invite(app, node_id, queues=("convert",))
     key = invited["node_api_key"]
     # convert queue requires a GPU on the node (effective_queues rule)
     _register_node(app, node_id, key, queues=("convert",), gpu={"model": "RTX 4090", "vram_gb": 24})
     worker = _register_worker(app, node_id, key, "tts")
-    job_id = _submit_job(app, "convert")
+    # #126: convert is admitted by prep_job_id — create a completed prep job
+    # with a contract-valid package, then submit the convert job against it.
+    from test_admission import insert_prep_job, write_package
+
+    pkg = write_package(tmp_path / "convert-package")
+    prep_id = str(uuid4())
+    insert_prep_job(sql, prep_id, f"file://{pkg}/")
+    job_id = _submit_job(app, "convert", prep_job_id=prep_id)
     response = _claim(app, key, job_id, worker["worker_id"])
     assert response.status_code == 200, response.text
     return {
@@ -605,8 +612,8 @@ def test_complete_bare_path_in_prefix_succeeds(app, sql):
     assert response.json()["status"] == "prep_complete"
 
 
-def test_complete_convert_output_outside_prefix_rejected(app, sql):
-    s = _setup_claimed_convert(app)
+def test_complete_convert_output_outside_prefix_rejected(app, sql, tmp_path):
+    s = _setup_claimed_convert(app, sql, tmp_path)
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=_node_headers(s["key"]),
@@ -619,8 +626,8 @@ def test_complete_convert_output_outside_prefix_rejected(app, sql):
     assert response.json()["error"]["code"] == "artifact_path_outside_prefix"
 
 
-def test_complete_convert_output_in_prefix_succeeds(app, sql):
-    s = _setup_claimed_convert(app)
+def test_complete_convert_output_in_prefix_succeeds(app, sql, tmp_path):
+    s = _setup_claimed_convert(app, sql, tmp_path)
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=_node_headers(s["key"]),
