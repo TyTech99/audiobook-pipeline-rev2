@@ -326,6 +326,17 @@ class PrepWorker:
                     logger.warning("ABBYY XML ingestion skipped: %s", e)
             # Extract metadata early (needed for normalization header detection)
             metadata = doc["metadata"]
+            # Metadata extraction from the scanned title page (#85): embedded
+            # metadata carries title/author only when the source file has
+            # it; scanned ABBYY books ship None. Recover them from the raw
+            # page text and ABBYY bounding-box typography.
+            from worker.prep.metadata_extract import extract_title_author
+
+            extracted = extract_title_author(doc["pages"], abbyy_pages)
+            if extracted["title"] and not (metadata.get("title") or "").strip():
+                metadata["title"] = extracted["title"]
+            if extracted["author"] and not (metadata.get("author") or "").strip():
+                metadata["author"] = extracted["author"]
             title_hint = metadata.get("title") or job.get("metadata", {}).get("title") or ""
             author_hint = metadata.get("author") or job.get("metadata", {}).get("author") or ""
             # Classify and detect structure on the RAW page text: the
