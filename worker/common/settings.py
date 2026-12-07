@@ -18,6 +18,7 @@ def flatten_worker_settings(raw: dict) -> dict:
       - redis_host/port/password/db from redis.*
       - coordinator_url, api_key from coordinator.*
       - llm nested block kept as `llm`
+      - s3_endpoint/s3_bucket from S3_ENDPOINT/S3_BUCKET env (#124 P1)
       - output_prefix from processing.output_prefix or STORAGE_ROOT-based default
       - default_recipe_image from env DEFAULT_RECIPE_IMAGE or top-level or
         `audiobook-recipe-michael-cosyvoice:local`
@@ -67,6 +68,11 @@ def flatten_worker_settings(raw: dict) -> dict:
     storage_root = str(
         storage.get("root") or os.environ.get("STORAGE_ROOT", "/var/lib/audiobook")
     ).rstrip("/")
+    #124 P1: S3 endpoint/bucket from env (issue spec: read S3_ENDPOINT and
+    #S3_BUCKET from env). Empty when unset; scoped credentials arrive at
+    #claim time (P2), not from static config.
+    s3_endpoint = str(os.environ.get("S3_ENDPOINT", "")).strip()
+    s3_bucket = str(os.environ.get("S3_BUCKET", "")).strip()
 
     default_recipe_image = (
         os.environ.get("DEFAULT_RECIPE_IMAGE", "").strip()
@@ -86,5 +92,7 @@ def flatten_worker_settings(raw: dict) -> dict:
         "llm": llm,
         "output_prefix": output_prefix,
         "storage_root": storage_root,
+        "s3_endpoint": s3_endpoint,
+        "s3_bucket": s3_bucket,
         "default_recipe_image": default_recipe_image,
     }

@@ -2,3 +2,4 @@ httpx
 redis
 pyyaml
 docker
+boto3

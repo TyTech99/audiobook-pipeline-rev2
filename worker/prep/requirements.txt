@@ -6,3 +6,4 @@ pillow
 isbnlib
 pytesseract
 pyspellchecker
+boto3
