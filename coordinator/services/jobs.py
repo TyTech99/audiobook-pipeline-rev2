@@ -485,6 +485,30 @@ def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> 
 
 
 
+def clear_claim_artifacts(conn, redis_client, job_id) -> None:
+    """Clear the three in-flight artifacts a worker leaves behind (#145).
+
+    A worker that fails a job normally leaves its entry in a processing queue,
+    its timestamp in the Redis claim hash, and its durable claim row. Those
+    are the same three artifacts the reaper reads to decide what to reclaim,
+    so an explicit fail must remove them or the reaper requeues the job a
+    second time and burns another retry. Shared with the reaper's claim
+    rotation so both paths clean up identically.
+    """
+    job_key = str(job_id)
+    for processing in (PREP_PROCESSING, CONVERT_PROCESSING):
+        for raw in redis_client.lrange(processing, 0, -1):
+            try:
+                entry = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if str(entry.get("job_id")) == job_key:
+                redis_client.lrem(processing, 1, raw)
+    redis_client.hdel(CLAIMS_HASH, job_key)
+    if conn is not None:
+        conn.execute("DELETE FROM job_claims WHERE job_id = %s", (job_id,))
+
+
 def fail_job(
     conn: Connection,
     job_id,
@@ -561,6 +585,10 @@ def fail_job(
             "UPDATE jobs SET status = %s, error = %s, retry_count = %s, convert = %s, updated_at = %s WHERE job_id = %s",
             (new_status, error, retry_count, Json(phase_data), now, job_id),
         )
+    # #145: the requeue above is the only one. Drop the worker's processing
+    # entry, Redis claim hash and durable claim row so the reaper cannot see
+    # this job as a stale claim and requeue it again (burning a second retry).
+    clear_claim_artifacts(conn, redis_client, job_id)
     return {"job_id": str(job_id), "status": new_status, "retry_count": retry_count}
 
 
