@@ -68,13 +68,30 @@ def _install_supervisor_files(host, prefix: str, state: dict | None = None) -> N
 
 
 def _coordinator_unit(prefix: str) -> str:
+    # [Unit]/[Install] match the unit style actually installed on the drill
+    # host (192.168.1.201, hand-written 2026-12-03): the generator must emit
+    # an enableable unit, because RealHost.install_unit ends with
+    # `systemctl enable --now` — which fails outright without [Install] —
+    # and reboot tolerance (#146) needs WantedBy=multi-user.target. The
+    # docker ordering is what makes a cold boot deterministic: compose only
+    # runs once the daemon is up, so the restart: unless-stopped policies in
+    # the compose file are what keep the stack alive afterwards.
     return (
+        "[Unit]\n"
+        "Description=Audiobook Pipeline Coordinator (rev2)\n"
+        "After=docker.service network-online.target\n"
+        "Requires=docker.service\n"
+        "Wants=network-online.target\n"
+        "\n"
         "[Service]\n"
         "Type=oneshot\n"
         "RemainAfterExit=yes\n"
         f"ExecStart=docker compose -f {prefix}/docker-compose.dev.yml up -d --build\n"
         f"ExecStop=docker compose -f {prefix}/docker-compose.dev.yml down\n"
         "EnvironmentFile=/etc/audiobook/coordinator.env\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
     )
 
 
@@ -89,7 +106,16 @@ def _node_task() -> str:
 
 
 def _node_unit(prefix: str) -> str:
+    # Same [Unit]/[Install] shape as the coordinator unit (#146): an
+    # enableable unit that only starts once the docker daemon is up, so the
+    # ExecStartPre build chain below runs deterministically on a cold boot.
     return (
+        "[Unit]\n"
+        "Description=Audiobook Pipeline Node Supervisor (rev2)\n"
+        "After=docker.service network-online.target\n"
+        "Requires=docker.service\n"
+        "Wants=network-online.target\n"
+        "\n"
         "[Service]\n"
         # ExecStartPre rebuilds every image; the TTS build alone installs
         # torch + CUDA wheels and runs minutes past systemd's 90s default,
@@ -108,4 +134,7 @@ def _node_unit(prefix: str) -> str:
         "-v /etc/audiobook/hardware.json:/etc/audiobook/hardware.json:ro "
         f"{SUPERVISOR_IMAGE}\n"
         "EnvironmentFile=/etc/audiobook/node.env\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
     )

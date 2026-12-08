@@ -514,6 +514,53 @@ def test_coordinator_install_binds_redis_to_the_state_file():
     assert '"127.0.0.1:6379:6379"' not in compose
 
 
+# --- #146 reboot tolerance: enableable units + restart policies ------------
+
+
+def test_generated_coordinator_unit_is_enableable_and_boot_ordered():
+    host = MemoryHost()
+    assert install_coordinator(host, coordinator_state(), [])["code"] == EXIT_OK
+    unit = host.units[linux_paths()["coordinator_unit"]]
+    # RealHost.install_unit ends with `systemctl enable --now`, which fails
+    # without an [Install] section, and a reboot only re-runs the unit when
+    # WantedBy=multi-user.target is present.
+    assert "[Install]" in unit
+    assert "WantedBy=multi-user.target" in unit
+    # Cold boot must order the compose start after the docker daemon.
+    assert "After=docker.service network-online.target" in unit
+    assert "Requires=docker.service" in unit
+
+
+def test_generated_node_unit_is_enableable_and_boot_ordered():
+    host = MemoryHost(gpu=False, ips=["10.0.0.5"])
+    assert install_node(host, node_state(queues=["prep"]), FakeApi(), [])["code"] == EXIT_OK
+    unit = host.units["audiobook-supervisor.service"]
+    assert "[Install]" in unit
+    assert "WantedBy=multi-user.target" in unit
+    assert "After=docker.service network-online.target" in unit
+    assert "Requires=docker.service" in unit
+    # The ExecStartPre chain is the cold-boot rebuild path (#146); the new
+    # sections must not have disturbed it.
+    for step in (
+        "record-hardware.sh",
+        "supervisor.Dockerfile",
+        "build-images.sh",
+        "docker rm -f audiobook-supervisor",
+    ):
+        assert step in unit
+
+
+def test_installed_compose_stack_carries_unless_stopped_restart_policies():
+    host = MemoryHost()
+    assert install_coordinator(host, coordinator_state(), [])["code"] == EXIT_OK
+    installed = host.read(linux_paths()["coordinator_prefix"] + "/docker-compose.dev.yml")
+    assert isinstance(installed, str)
+    compose = yaml.safe_load(installed)
+    services = compose["services"]
+    for name in ("redis", "postgres", "coordinator"):
+        assert services[name]["restart"] == "unless-stopped", name
+
+
 def test_standalone_invites_a_local_node_and_checks_its_key():
     host = MemoryHost(gpu=False)
     api = FakeApi()
