@@ -361,3 +361,69 @@ def test_presign_503_when_storage_not_configured(s3_app, clean_db):
         assert response.status_code == 503, response.text
     finally:
         client.app.state.settings = original
+
+
+def test_presign_convert_job_prefixes(s3_app, clean_db, tmp_path):
+    """A convert job's presigned URLs are scoped to packages/{job_id}/ and audio/{job_id}/."""
+    from test_admission import write_package
+
+    client = s3_app
+    pkg = write_package(tmp_path / "convert-pkg")
+    prep_id = str(uuid4())
+    pool = client.app.state.pool
+    with pool.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, type, status, input_format, input_url, package_url, metadata,
+                prep, convert, progress, error, retry_count, created_at, updated_at
+            ) VALUES (
+                %s, 'prep', 'prep_complete', 'pdf', 'file:///input/x.pdf', %s, '{}'::jsonb,
+                '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, NULL, 0, now(), now()
+            )
+            """,
+            (prep_id, f"file://{pkg}/"),
+        )
+        conn.commit()
+
+    response = client.post(
+        "/api/v1/jobs",
+        headers=OP,
+        json={"type": "convert", "prep_job_id": prep_id, "metadata": {}},
+    )
+    assert response.status_code == 201, response.text
+    job_id = response.json()["job_id"]
+
+    node_id = "node-convert-presign"
+    invite = _invite(client, node_id)
+    key = invite["node_api_key"]
+    response = client.post(
+        f"/api/v1/nodes/{node_id}/register",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "queues": ["prep", "convert"],
+            "hardware": {"cpu": 4, "ram_gb": 16, "gpu": {"model": "RTX 4090", "vram_gb": 24}},
+            "working_hours": HOURS,
+        },
+    )
+    assert response.status_code == 200, response.text
+    worker_id = str(uuid4())
+    _register_worker(client, node_id, key, "tts", worker_id)
+    claim = _claim(client, key, job_id, worker_id)
+
+    response = _presign(
+        client,
+        key,
+        job_id,
+        [
+            {"key": f"packages/{job_id}/bundle.zip", "method": "put"},
+            {"key": f"audio/{job_id}/out.m4b", "method": "put"},
+        ],
+        claim_token=claim["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    urls = response.json()["urls"]
+    assert urls[0]["key"] == f"packages/{job_id}/bundle.zip"
+    assert urls[1]["key"] == f"audio/{job_id}/out.m4b"
+    assert "packages/" in urls[0]["url"]
+    assert "audio/" in urls[1]["url"]
