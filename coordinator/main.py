@@ -14,7 +14,7 @@ from coordinator.config import Settings, load_settings
 from coordinator.db.postgres import apply_schema, make_pool
 from coordinator.errors import ApiError
 from coordinator.logging_setup import setup_logging
-from coordinator.routers import health, jobs, nodes, storage, workers
+from coordinator.routers import health, jobs, nodes, storage, uploads, workers
 from coordinator.services.reaper import run_reaper
 from coordinator.services.rules import hash_key as hash_key_fn
 
@@ -75,6 +75,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(workers.router, prefix="/api/v1/workers")
     app.include_router(jobs.router, prefix="/api/v1/jobs")
     app.include_router(storage.router, prefix="/api/v1/jobs")
+    app.include_router(uploads.router, prefix="/api/v1/uploads")
 
     @app.exception_handler(ApiError)
     def api_error(_request: Request, exc: ApiError):

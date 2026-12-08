@@ -72,6 +72,16 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs (status);
 CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs (created_at DESC);
 
+-- #106: one row per uploaded source, attributed to the submitting principal.
+CREATE TABLE IF NOT EXISTS uploads (
+    id uuid PRIMARY KEY,
+    owner text NOT NULL,
+    filename text NOT NULL,
+    size_bytes bigint NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads (owner);
+
 -- Existing deployments predate the owner column; CREATE TABLE IF NOT EXISTS
 -- does not alter them, so add it idempotently on every schema apply.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner text;

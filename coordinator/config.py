@@ -46,6 +46,10 @@ class Settings:
     raw: dict = field(default_factory=dict)
     # #106: preshared agent key(s), kept separate from the operator keys.
     agent_api_keys: list[str] = field(default_factory=list)
+    # #106 upload hardening: request-size cap and source-format allowlist.
+    # Dev/test defaults; both are operator-configurable in config/*.yaml.
+    max_upload_bytes: int = 50 * 1024 * 1024
+    upload_allowed_formats: tuple[str, ...] = (".pdf", ".epub")
 
     def redis_url(self) -> str:
         password = self.redis_password
@@ -62,6 +66,7 @@ def load_settings(path: str | Path) -> Settings:
     auth = data.get("auth") or {}
     worker = data.get("worker") or {}
     job_cfg = data.get("job") or {}
+    upload_cfg = data.get("upload") or {}
     keys = [key for key in auth.get("operator_api_keys") or [] if key]
     if not keys:
         raise SystemExit("coordinator config has no operator API key")
@@ -75,6 +80,18 @@ def load_settings(path: str | Path) -> Settings:
     database = postgres.get("database") or "audiobook"
     auth_part = f"{user}:{password}@" if user else ""
     dsn = f"postgresql://{auth_part}{host}:{port}/{database}"
+    max_upload_bytes = int(upload_cfg.get("max_upload_bytes") or 50 * 1024 * 1024)
+    formats = (
+        upload_cfg.get("allowed_formats")
+        or upload_cfg.get("upload_allowed_formats")
+        or [".pdf", ".epub"]
+    )
+    allowed_formats = []
+    for fmt in formats:
+        value = str(fmt).strip().lower()
+        if not value.startswith("."):
+            value = "." + value
+        allowed_formats.append(value)
     return Settings(
         coordinator_id=coordinator_id,
         operator_api_keys=keys,
@@ -95,5 +112,7 @@ def load_settings(path: str | Path) -> Settings:
         heartbeat_timeout_seconds=int(worker.get("heartbeat_timeout_seconds") or 120),
         probe_timeout_seconds=int(worker.get("probe_timeout_seconds") or 90),
         claim_lease_seconds=int(job_cfg.get("claim_lease_seconds") or 120),
+        max_upload_bytes=max_upload_bytes,
+        upload_allowed_formats=tuple(allowed_formats),
         raw=data,
     )
