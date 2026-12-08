@@ -40,6 +40,7 @@ from coordinator.services.jobs import (
     PREP_PROCESSING,
     PREP_QUEUE,
     _storage_root,
+    clear_claim_artifacts,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,7 +141,7 @@ def _resolve(conn, redis_client, *, row, message, error, max_retries: int, stats
     job_id = row["job_id"]
     retry_count = (row["retry_count"] or 0) + 1
     is_convert = row["type"] == "convert" or row["status"] == "converting"
-    if retry_count > max_retries:
+    if retry_count >= max_retries:
         logger.warning("Job %s exceeded max retries (%d), dead-lettering", job_id, max_retries)
         _fail_row(conn, redis_client, row, retry_count, error, is_convert)
         stats["dead_lettered"] += 1
@@ -209,7 +210,7 @@ def _redis_scan(redis_client, stale_threshold: float, max_retries: int, stats: d
                 redis_client.hdel(CLAIMS_HASH, job_id)
                 retry_count = job.get("retry_count", 0) + 1
                 job["retry_count"] = retry_count
-                if retry_count > max_retries:
+                if retry_count >= max_retries:
                     logger.warning("Job %s exceeded max retries (%d), dead-lettering", job_id, max_retries)
                     redis_client.rpush(
                         FAILED_QUEUE,
@@ -268,16 +269,9 @@ def _claim_scan(conn, redis_client, max_retries: int, stats: dict) -> None:
             stats["claims_rotated"] += 1
             continue
         # In flight: clean the Redis processing queue so the Redis scan does
-        # not double-requeue the job this scan is about to requeue.
-        processing = CONVERT_PROCESSING if row["status"] == "converting" else PREP_PROCESSING
-        for raw in redis_client.lrange(processing, 0, -1):
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue
-            if entry.get("job_id") == str(job_id):
-                redis_client.lrem(processing, 1, raw)
-        redis_client.hdel(CLAIMS_HASH, str(job_id))
+        # not double-requeue the job this scan is about to requeue. The shared
+        # helper also drops the claim hash and the durable claim row (#145).
+        clear_claim_artifacts(conn, redis_client, job_id)
         # Invalidate the stale worker: its claim token is dead once the claim
         # row is dropped, so it can no longer act on the reclaimed job.
         conn.execute(
@@ -291,7 +285,6 @@ def _claim_scan(conn, redis_client, max_retries: int, stats: dict) -> None:
             error="claim_lease_expired",
             max_retries=max_retries, stats=stats,
         )
-        conn.execute("DELETE FROM job_claims WHERE job_id = %s", (job_id,))
         stats["claims_rotated"] += 1
 
 
