@@ -30,6 +30,9 @@ s3:
 auth:
   operator_api_keys:
     - "${API_KEY_OPERATOR}"
+  # #106 MVP: preshared agent key, separate from the operator key.
+  agent_api_keys:
+    - "${API_KEY_AGENT}"
 
 queues:
   prep: "prep:pending"

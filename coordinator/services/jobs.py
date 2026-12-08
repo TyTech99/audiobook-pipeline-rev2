@@ -187,7 +187,13 @@ def _public(row: dict) -> dict:
     }
 
 
-def submit_job(conn: Connection, body: dict, settings: Settings, redis_client: redis.Redis) -> dict:
+def submit_job(
+    conn: Connection,
+    body: dict,
+    settings: Settings,
+    redis_client: redis.Redis,
+    principal: Principal | None = None,
+) -> dict:
     job_type = body.get("type")
     if job_type not in ("prep", "convert"):
         raise ApiError(400, "invalid_request", "type must be prep or convert")
@@ -221,17 +227,21 @@ def submit_job(conn: Connection, body: dict, settings: Settings, redis_client: r
         metadata["page_range"] = page_range
     job_id = uuid4()
     now = utcnow()
+    # #106: the job row records which principal submitted it. Internal callers
+    # that bypass HTTP keep the legacy operator attribution.
+    owner = principal.name if principal is not None else "operator"
     conn.execute(
         """
         INSERT INTO jobs (
-            job_id, type, status, input_format, input_url, package_url, metadata,
+            job_id, type, status, owner, input_format, input_url, package_url, metadata,
             prep, convert, progress, error, retry_count, created_at, updated_at
         )
-        VALUES (%s, %s, 'submitted', %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s)
+        VALUES (%s, %s, 'submitted', %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s)
         """,
         (
             job_id,
             job_type,
+            owner,
             input_format,
             input_url,
             package_url,
