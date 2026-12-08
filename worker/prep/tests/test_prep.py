@@ -2,6 +2,8 @@
 
 import io
 import json
+import logging
+import posixpath
 import struct
 import zipfile
 
@@ -69,6 +71,65 @@ def make_test_epub() -> bytes:
         zf.writestr(
             "OEBPS/ch2.xhtml",
             '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 2</title></head><body><h1>Chapter 2</h1><p>This is the second chapter. More content here.</p></body></html>',
+        )
+    return buf.getvalue()
+
+
+def make_epub_149(opf_dir: str = "OEBPS", chapters: list[dict] | None = None) -> bytes:
+    """Synthetic EPUB for the issue #149 regression tests.
+
+    The OPF lives at <opf_dir>/content.opf and manifest hrefs are written
+    verbatim, so tests can exercise OPF-relative hrefs, percent-encoded
+    hrefs, and hrefs that do not resolve. Each chapter dict accepts:
+      href      manifest href (default "ch<i>.xhtml")
+      zip_path  where the XHTML is stored (default "<opf_dir>/<href basename>")
+      text      chapter body text (default "Chapter <i> has real text in it.")
+      write     False = chapter stays in the manifest but its file is never
+                written to the zip (unresolvable href)
+    """
+    if chapters is None:
+        chapters = [{}]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            f'<rootfiles><rootfile full-path="{opf_dir}/content.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        manifest = []
+        spine = []
+        for i, ch in enumerate(chapters, 1):
+            href = ch.get("href", f"ch{i}.xhtml")
+            item_id = f"ch{i}"
+            manifest.append(
+                f'<item id="{item_id}" href="{href}" media-type="application/xhtml+xml"/>'
+            )
+            spine.append(f'<itemref idref="{item_id}"/>')
+            if ch.get("write", True):
+                zip_path = ch.get("zip_path") or posixpath.join(
+                    opf_dir, posixpath.basename(href)
+                )
+                text = ch.get("text", f"Chapter {i} has real text in it.")
+                zf.writestr(
+                    zip_path,
+                    '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml">'
+                    f"<head><title>Ch {i}</title></head><body><p>{text}</p></body></html>",
+                )
+        zf.writestr(
+            f"{opf_dir}/content.opf",
+            '<?xml version="1.0"?>\n'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">\n'
+            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+            '    <dc:identifier id="id">test-149</dc:identifier>\n'
+            "    <dc:title>149 Test Book</dc:title>\n"
+            "    <dc:creator>149 Test Author</dc:creator>\n"
+            "    <dc:language>en</dc:language>\n"
+            "  </metadata>\n"
+            "  <manifest>\n" + "\n".join(manifest) + "\n  </manifest>\n"
+            f"  <spine>{''.join(spine)}</spine>\n"
+            "</package>",
         )
     return buf.getvalue()
 
@@ -390,6 +451,49 @@ def test_parse_epub():
     assert doc["total_pages"] == 2
     assert doc["metadata"]["title"] == "Test Book"
     assert doc["metadata"]["author"] == "Test Author"
+
+
+def test_parse_epub_resolves_href_relative_to_opf_dir():
+    """Issue #149: OCF hrefs are relative to the OPF file's directory, not
+    the zip root. A standard EPUB with the OPF under OEBPS/ must yield the
+    chapter text instead of silently empty pages."""
+    doc = parse_epub(make_epub_149())
+    assert doc["total_pages"] == 1
+    assert "Chapter 1 has real text in it." in doc["pages"][0]["text"]
+
+
+def test_parse_epub_resolves_href_under_text_dir():
+    """Same regression with the Text/ OPF layout used by many production
+    EPUBs."""
+    doc = parse_epub(make_epub_149(opf_dir="Text"))
+    assert "Chapter 1 has real text in it." in doc["pages"][0]["text"]
+
+
+def test_parse_epub_unquotes_percent_encoded_href():
+    """Percent-encoded manifest hrefs resolve to the decoded zip entry."""
+    doc = parse_epub(
+        make_epub_149(chapters=[{"href": "ch%201.xhtml", "zip_path": "OEBPS/ch 1.xhtml"}])
+    )
+    assert "Chapter 1 has real text in it." in doc["pages"][0]["text"]
+
+
+def test_parse_epub_logs_unresolvable_href(caplog):
+    """A chapter whose file is missing is logged with its href instead of
+    being silently swallowed (issue #149). Other chapters still parse."""
+    data = make_epub_149(chapters=[{}, {"href": "missing.xhtml", "write": False}])
+    with caplog.at_level(logging.WARNING):
+        doc = parse_epub(data)
+    assert "Chapter 1 has real text in it." in doc["pages"][0]["text"]
+    assert doc["pages"][1]["text"] == ""
+    assert any("missing.xhtml" in rec.getMessage() for rec in caplog.records)
+
+
+def test_parse_epub_raises_when_no_page_has_text():
+    """Fail loudly at parse time when no page yielded text, so the LLM
+    analyzer never degrades to an empty sample (issue #149)."""
+    data = make_epub_149(chapters=[{"href": "missing.xhtml", "write": False}])
+    with pytest.raises(ValueError, match="no text"):
+        parse_epub(data)
 
 
 def test_classify_epub_item():
