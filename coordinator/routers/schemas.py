@@ -104,3 +104,16 @@ class JobCompleteIn(BaseModel):
     performance_style: str | None = None
     error: str | None = None
     claim_token: str | None = None
+
+
+class PresignObjectIn(BaseModel):
+    key: str
+    method: str = "get"
+    expires_in: int | None = None
+    part_number: int | None = None
+    upload_id: str | None = None
+
+
+class PresignIn(BaseModel):
+    objects: list[PresignObjectIn] = Field(min_length=1, max_length=50)
+    claim_token: str | None = None

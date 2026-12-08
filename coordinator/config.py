@@ -30,6 +30,10 @@ class Settings:
     redis_password: str
     redis_db: int
     s3_endpoint: str
+    s3_bucket: str = ""
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    s3_region: str = "us-east-1"
     host: str = "0.0.0.0"
     port: int = 8000
     log_level: str = "INFO"
@@ -77,6 +81,10 @@ def load_settings(path: str | Path) -> Settings:
         redis_password=str(redis_cfg.get("password") or ""),
         redis_db=int(redis_cfg.get("db") or 0),
         s3_endpoint=str(s3.get("endpoint") or ""),
+        s3_bucket=str(s3.get("bucket") or ""),
+        s3_access_key=str(s3.get("access_key") or ""),
+        s3_secret_key=str(s3.get("secret_key") or ""),
+        s3_region=str(s3.get("region") or "us-east-1"),
         host=str(server.get("host") or "0.0.0.0"),
         port=int(server.get("port") or 8000),
         log_level=str((data.get("logging") or {}).get("level") or "INFO"),
