@@ -1459,6 +1459,48 @@ def test_detect_chapters_unnumbered_section_slug():
     assert chapters[0]["pages"] == [1, 2]
 
 
+def test_detect_chapters_academic_front_matter():
+    # Issue #84 (The Abilities of Man, job cdc650ce): academic front matter
+    # breaks the chapter detector three ways, all reproduced from the real
+    # PyMuPDF text layer of the book:
+    # 1. a running header ('vi' + 'FOREWORD') re-triggers the Foreword section;
+    # 2. a part page ('PART I' + title + 'CHAPTER' + 'I') merges the part and
+    #    the chapter into one heading;
+    # 3. 'CHAPTER' and its number arrive on separate lines, so chapters II
+    #    and III are missed entirely.
+    from worker.prep.pdf_parser import detect_chapters
+
+    pages = [
+        {"page": 9, "text": "FOREWORD\n\nTHIS work is the product of many hands and much patience.\n\nFurther body text of the foreword.", "images": 0},
+        {"page": 10, "text": "vi\nFOREWORD\nstimulating comments on\nthe\ntext, and further thanks must be rendered for several remarks that have been useful.", "images": 0},
+        {"page": 13, "text": "PART I\nTHE RIVAL DOCTRINES\nCHAPTER\nI\nTHE PROBLEM\nTo begin with, a few lines may be useful to mark out the ground of our inquiry.", "images": 0},
+        {"page": 16, "text": "CHAPTER\nII\nMONARCHIC DOCTRINE\n:\n\" INTELLIGENCE.\nPRESENT DOMINANCE OF THIS DOCTRINE.\nUniversal Acceptance in Popular Usage.", "images": 0},
+        {"page": 38, "text": "CHAPTER\nIII\nOLIGARCHIC DOCTRINE\n: FORMAL FACULTIES.\nGENERAL NATURE OF THE DOCTRINE.\nAssumption of a Few Great Powers.", "images": 0},
+        {"page": 53, "text": "CHAPTER IV\nOLIGARCHIC DOCTRINE\n: TYPES\nCURRENT ADVOCACY.\nGeneral Nature of the Doctrine.\nThe Trait of Perseveration.", "images": 0},
+    ]
+    chapters = detect_chapters(pages)
+    sections = [ch["section"] for ch in chapters]
+    # (a) the repeated 'Foreword' running header must not create a second section
+    assert sections.count("section-foreword") == 1
+    # (b) part and chapter are distinct levels: Part I keeps its own title and
+    #     chapter I is detected separately
+    assert "section-part-i" in sections
+    assert "chapter-1" in sections
+    # (3) chapters II and III are detected despite the split 'CHAPTER' + number lines
+    assert "chapter-2" in sections
+    assert "chapter-3" in sections
+    assert "chapter-4" in sections
+    by_section = {ch["section"]: ch for ch in chapters}
+    # boundaries: each chapter starts on its own page
+    assert by_section["chapter-1"]["start_page"] == 13
+    assert by_section["chapter-2"]["start_page"] == 16
+    assert by_section["chapter-3"]["start_page"] == 38
+    assert by_section["chapter-4"]["start_page"] == 53
+    # the part heading keeps its own title (not merged with the chapter title)
+    assert by_section["section-part-i"]["title"] == "The Rival Doctrines"
+    assert by_section["chapter-1"]["title"] == "The Problem"
+
+
 def test_pdf_and_epub_classifiers_agree():
     # Issue #42: classify_page and classify_epub_item are wrappers over
     # one classifier. Every input must classify identically on both

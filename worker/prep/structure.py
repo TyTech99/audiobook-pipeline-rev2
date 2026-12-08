@@ -170,11 +170,29 @@ def find_headings(units):
             if shown > 12:
                 break
             got = heading_number(ln, (found[-1]["number"] + 1) if found else 1)
+            split_after = None
+            if got is None and is_chapter_word(ln.strip()):
+                # 'CHAPTER' and its number can be set on separate lines (issue #84,
+                # The Abilities of Man pp. 13/16/38): read the number from the next
+                # non-blank line so the chapter is not missed.
+                for j in range(li + 1, len(lines)):
+                    tok = lines[j].strip()
+                    if not tok:
+                        continue
+                    if len(tok) <= 8 and re.fullmatch(r"[A-Za-z]+|\d+", tok):
+                        n_split = chapter_number(tok.upper())
+                        if n_split is not None:
+                            got = (n_split, False)
+                            split_after = j
+                    break
             if got is None:
                 # Check for unnumbered section headings (Introduction, Part I, etc.)
                 unum = unnumbered_section_number(ln, (found[-1]["number"] + 1) if found else 1)
                 if unum is not None:
                     n, label = unum
+                    if any(prev.get("unnumbered") and prev.get("label", "").casefold() == label.casefold()
+                           for prev in found):
+                        continue        # a running header reprinted this section's title: not a second section (issue #84)
                     k = li + 1
                     while k < len(lines) and not lines[k].strip():
                         k += 1
@@ -184,6 +202,8 @@ def find_headings(units):
                     title = []
                     while k < len(lines) and lines[k].strip() and len(title) < 3:
                         line_text = lines[k].strip()
+                        if is_chapter_word(line_text) or heading_number(line_text, (found[-1]["number"] + 1) if found else 1) is not None:
+                            break       # a chapter heading follows on this page: not part of this section's title (issue #84)
                         if not pageparts._mostly_upper(line_text):
                             break
                         if len(line_text) > 50:
@@ -199,10 +219,9 @@ def find_headings(units):
                         found.pop()
                         h["replaced_earlier"] = True
                     found.append(h)
-                    break
                 continue
             n, guessed = got
-            k = li + 1
+            k = (split_after + 1) if split_after is not None else li + 1
             while k < len(lines) and not lines[k].strip():
                 k += 1
             title = []
