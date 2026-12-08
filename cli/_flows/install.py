@@ -186,6 +186,9 @@ def install_standalone(host, state: dict, api, messages: list[str], force: bool 
         "operator_api_key": env["API_KEY_OPERATOR"],
         "queues": list(state.get("queues") or ["prep"]),
         "working_hours": state.get("working_hours") or {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"},
+        # #107: node state carries prototype/production so registration can
+        # declare which routing policy this node participates in.
+        "mode": state.get("mode") or "production",
         "redis": {
             "host": "127.0.0.1",
             "port": 6379,

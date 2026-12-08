@@ -71,6 +71,7 @@ def _public(row: dict, probe: dict | None = None) -> dict:
         "effective_queues": list(row["effective_queues"] or []),
         "hardware": row["hardware"],
         "working_hours": row["working_hours"],
+        "mode": row["mode"] or "production",
         "last_heartbeat_at": iso(row["last_heartbeat_at"]),
     }
     if probe is not None:
@@ -153,18 +154,21 @@ def register(conn: Connection, node_id: str, body: dict, settings: Settings) -> 
     now = utcnow()
     hardware = body.get("hardware") or {}
     hours = _hours(body["working_hours"])
+    mode = body.get("mode") or "production"
+    if mode not in {"prototype", "production"}:
+        raise ApiError(400, "invalid_request", "mode must be prototype or production")
     effective = effective_queues(list(row["allowed_queues"]), body["queues"], hardware)
     new_state = "draining" if row["state"] == "draining" else "commissioned"
     conn.execute(
         """
         UPDATE nodes
         SET state = %s, hardware = %s, working_hours = %s, effective_queues = %s,
-            last_heartbeat_at = %s, updated_at = %s
+            mode = %s, last_heartbeat_at = %s, updated_at = %s
         WHERE node_id = %s
         """,
-        (new_state, Json(hardware), Json(hours), effective, now, now, node_id),
+        (new_state, Json(hardware), Json(hours), effective, mode, now, now, node_id),
     )
-    return {"node_id": node_id, "state": new_state, "effective_queues": effective}
+    return {"node_id": node_id, "state": new_state, "effective_queues": effective, "mode": mode}
 
 
 def heartbeat(conn: Connection, node_id: str, settings: Settings, redis_client=None) -> dict:

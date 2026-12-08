@@ -1674,6 +1674,33 @@
             ],
             "title": "Page Range",
             "description": "Optional 1-based inclusive page range [start, end] for PDF processing"
+          },
+          "target_worker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Worker",
+            "description": "#107 operator-only: worker_id pinned to this job; only that worker may claim it"
+          },
+          "bypass_constraints": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bypass Constraints",
+            "description": "#107 operator-only: constraints to bypass; valid only on a pinned job ('working_hours' is forward-compatible plumbing, not yet enforced)"
           }
         },
         "type": "object",
@@ -1850,6 +1877,12 @@
           },
           "working_hours": {
             "$ref": "#/components/schemas/WorkingHoursIn"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "description": "prototype | production (#107): prototype nodes only claim pinned jobs",
+            "default": "production"
           }
         },
         "type": "object",

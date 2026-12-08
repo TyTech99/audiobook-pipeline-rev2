@@ -163,6 +163,8 @@ def _public(row: dict) -> dict:
         "job_id": str(row["job_id"]),
         "type": row["type"],
         "status": row["status"],
+        "target_worker": row.get("target_worker"),
+        "bypass_constraints": row.get("bypass_constraints"),
         "input_format": row["input_format"],
         "input_url": row["input_url"],
         "package_url": row["package_url"],
@@ -225,6 +227,20 @@ def submit_job(
         if page_range[1] < page_range[0]:
             raise ApiError(400, "invalid_request", "page_range end must be >= start")
         metadata["page_range"] = page_range
+    # #107: pin/bypass fields are operator-gated at the router. Coupling is a
+    # service invariant: an unpinned job may never bypass a constraint.
+    target_worker = body.get("target_worker")
+    bypass_constraints = body.get("bypass_constraints")
+    if target_worker is not None and not isinstance(target_worker, str):
+        raise ApiError(400, "invalid_request", "target_worker must be a worker_id string")
+    if bypass_constraints is not None:
+        if not isinstance(bypass_constraints, list) or not all(isinstance(c, str) for c in bypass_constraints):
+            raise ApiError(400, "invalid_request", "bypass_constraints must be a list of strings")
+        if not target_worker:
+            raise ApiError(400, "invalid_request", "bypass_constraints requires a pinned job")
+        unknown = [c for c in bypass_constraints if c != "working_hours"]
+        if unknown:
+            raise ApiError(400, "invalid_request", f"unsupported bypass constraint: {unknown[0]}")
     job_id = uuid4()
     now = utcnow()
     # #106: the job row records which principal submitted it. Internal callers
@@ -233,15 +249,18 @@ def submit_job(
     conn.execute(
         """
         INSERT INTO jobs (
-            job_id, type, status, owner, input_format, input_url, package_url, metadata,
+            job_id, type, status, owner, target_worker, bypass_constraints,
+            input_format, input_url, package_url, metadata,
             prep, convert, progress, error, retry_count, created_at, updated_at
         )
-        VALUES (%s, %s, 'submitted', %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s)
+        VALUES (%s, %s, 'submitted', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s)
         """,
         (
             job_id,
             job_type,
             owner,
+            target_worker,
+            Json(bypass_constraints) if bypass_constraints is not None else None,
             input_format,
             input_url,
             package_url,
@@ -268,6 +287,10 @@ def submit_job(
     }
     if page_range is not None:
         message["page_range"] = page_range
+    if target_worker:
+        # #107: the pinned job rides the normal type queue; the worker reads
+        # this field after its blmove and passes the job back if it is not me.
+        message["target_worker"] = target_worker
     if job_type == "convert":
         message["package_url"] = package_url
         message["voice_recipe"] = metadata.get("voice_recipe") or {}
@@ -331,6 +354,14 @@ def claim_job(conn: Connection, job_id, body: dict, node_id: str, settings: Sett
     ).fetchone()
     if existing is not None and existing["lease_expires_at"] > utcnow():
         raise ApiError(409, "claim_held", "job is already claimed", {"lease_expires_at": iso(existing["lease_expires_at"])})
+    # #107: routing policy, enforced here rather than by duplicating queues.
+    # A pinned job belongs to exactly one worker; a prototype node never takes
+    # an ordinary job out of the production queues.
+    target = row["target_worker"]
+    if target and str(worker["worker_id"]) != str(target):
+        raise ApiError(403, "pin_mismatch", "job is pinned to another worker")
+    if (node_row["mode"] or "production") == "prototype" and not target:
+        raise ApiError(403, "prototype_only", "prototype nodes only claim pinned jobs")
     token = secrets.token_hex(32)
     now = utcnow()
     lease = now + timedelta(seconds=settings.claim_lease_seconds)

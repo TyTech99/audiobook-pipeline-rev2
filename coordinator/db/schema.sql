@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     effective_queues text[] NOT NULL DEFAULT '{}',
     hardware jsonb,
     working_hours jsonb,
+    mode text NOT NULL DEFAULT 'production',
     last_heartbeat_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
@@ -51,6 +52,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     status text NOT NULL,
     -- #106: the principal whose key submitted the job ("operator" or "agent").
     owner text,
+    -- #107: operator-only routing pin and forward-compatible constraint bypass.
+    target_worker text,
+    bypass_constraints jsonb,
     input_format text,
     input_url text,
     package_url text,
@@ -71,6 +75,9 @@ CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs (created_at DESC);
 -- Existing deployments predate the owner column; CREATE TABLE IF NOT EXISTS
 -- does not alter them, so add it idempotently on every schema apply.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner text;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS target_worker text;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS bypass_constraints jsonb;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'production';
 
 -- #125: durable claim binding a job to the node/worker that claimed it.
 -- One active claim per job; re-claiming overwrites the row, which is how a

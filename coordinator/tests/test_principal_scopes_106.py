@@ -11,6 +11,7 @@ from coordinator.auth import (
     ARTIFACTS_READ,
     JOBS_READ,
     JOBS_WRITE,
+    PIN_JOBS,
     Principal,
     require_scope,
 )
@@ -32,7 +33,7 @@ def with_agent_key(app, monkeypatch):
 
 def test_seeded_principals_have_locked_scopes():
     assert AGENT_SCOPES == frozenset({JOBS_WRITE, JOBS_READ, ARTIFACTS_READ})
-    assert ALL_SCOPES - AGENT_SCOPES == frozenset({ADMIN_ALL})
+    assert ALL_SCOPES - AGENT_SCOPES == frozenset({ADMIN_ALL, PIN_JOBS})
     operator = Principal(name="operator", key_class="operator", scopes=ALL_SCOPES)
     agent = Principal(name="agent", key_class="agent", scopes=AGENT_SCOPES)
     assert operator.scopes == ALL_SCOPES
