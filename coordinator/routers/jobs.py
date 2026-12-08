@@ -1,8 +1,11 @@
 from uuid import UUID, uuid4
 
+import json
 import os
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from jsonschema import Draft7Validator
 from psycopg import Connection
 
 from coordinator.auth import Principal, get_conn, get_principal, require_operator
@@ -11,6 +14,23 @@ from coordinator.routers.schemas import JobClaimIn, JobCompleteIn, JobProgressIn
 from coordinator.services import jobs as job_service
 
 router = APIRouter()
+
+_JOB_SCHEMA = json.loads((Path(__file__).resolve().parents[2] / "schemas" / "job.json").read_text())
+_JOB_VALIDATOR = Draft7Validator(_JOB_SCHEMA)
+
+
+async def validate_job_schema(request: Request):
+    """#100: validate the raw submit body against schemas/job.json (Draft7)
+    before Pydantic parses it. Raises ApiError(400) on failure."""
+    raw = await request.body()
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ApiError(400, "invalid_request", "Malformed request body")
+    errors = sorted(_JOB_VALIDATOR.iter_errors(body), key=lambda e: list(e.absolute_path))
+    if errors:
+        first = errors[0]
+        raise ApiError(400, "invalid_request", f"schema validation failed: {first.message}")
 
 
 def _node_principal(principal: Principal = Depends(get_principal)) -> Principal:
@@ -48,6 +68,7 @@ def upload_file(
 def submit_job(
     body: JobSubmitIn,
     request: Request,
+    _schema: None = Depends(validate_job_schema),
     _: Principal = Depends(require_operator),
     conn: Connection = Depends(get_conn),
 ):
