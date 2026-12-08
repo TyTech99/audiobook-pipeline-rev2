@@ -1,9 +1,16 @@
 """#100: the raw submit body is validated against schemas/job.json (Draft7)
-before Pydantic parses it."""
+before Pydantic parses it.
+
+Also guards the container image side: jobs.py loads that schema at import.
+"""
+
+from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.usefixtures("clean_db")
+
+ROOT = Path(__file__).resolve().parents[2]
 
 OP = {"Authorization": "Bearer operator-secret"}
 
@@ -83,3 +90,17 @@ def test_submit_accepts_valid_body(app):
         },
     )
     assert response.status_code == 201, response.text
+
+
+def test_coordinator_image_copies_the_schemas_dir():
+    """#146 drill: jobs.py loads that path at import, so the image must ship it."""
+    lines = (ROOT / "deploy" / "coordinator.Dockerfile").read_text().splitlines()
+    copies = [line.strip() for line in lines if line.strip().startswith("COPY ")]
+    assert "COPY schemas /opt/audiobook/schemas" in copies, (
+        "coordinator/routers/jobs.py reads /opt/audiobook/schemas/job.json at "
+        "import; without this COPY the coordinator image restart-loops"
+    )
+    workdir = next(line.split()[1] for line in lines if line.startswith("WORKDIR "))
+    jobs_in_image = Path(workdir) / "coordinator" / "routers" / "jobs.py"
+    assert jobs_in_image.parents[2] / "schemas" / "job.json" == Path("/opt/audiobook/schemas/job.json")
+    assert '"schemas" / "job.json"' in (ROOT / "coordinator" / "routers" / "jobs.py").read_text()
