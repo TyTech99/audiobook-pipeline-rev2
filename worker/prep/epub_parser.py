@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+import posixpath
 import re
 import zipfile
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
+
+logger = logging.getLogger(__name__)
 
 
 NS = {
@@ -24,6 +29,7 @@ def parse_epub(data: bytes) -> dict:
         if rootfile is None:
             raise ValueError("No rootfile in container.xml")
         opf_path = rootfile.get("full-path")
+        opf_dir = posixpath.dirname(opf_path) if opf_path else ""
 
         opf = ET.fromstring(zf.read(opf_path))
         metadata = _extract_metadata(opf)
@@ -65,8 +71,16 @@ def parse_epub(data: bytes) -> dict:
                 page_num += 1
                 continue
 
+            resolved = None
             try:
-                content = zf.read(href)
+                # OCF hrefs are relative to the OPF file's directory, not the
+                # zip root (issue #149): a standard EPUB keeps its chapters
+                # under OEBPS/ or Text/. Strip any fragment, percent-decode,
+                # and resolve against the OPF directory before reading.
+                resolved = posixpath.normpath(
+                    posixpath.join(opf_dir, unquote(href.split("#")[0]))
+                )
+                content = zf.read(resolved)
                 root = ET.fromstring(content)
                 text = _extract_text(root).strip()
                 images = len(root.findall(".//xhtml:img", NS))
@@ -79,7 +93,13 @@ def parse_epub(data: bytes) -> dict:
                         "media_type": media_type,
                     }
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "EPUB chapter unreadable: manifest href %r resolved to %r: %s",
+                    href,
+                    resolved,
+                    exc,
+                )
                 pages.append(
                     {
                         "page": page_num,
@@ -90,6 +110,13 @@ def parse_epub(data: bytes) -> dict:
                     }
                 )
             page_num += 1
+
+    if not any(page["text"] for page in pages):
+        raise ValueError(
+            f"EPUB parsing produced no text: 0 of {len(pages)} pages had text. "
+            "Manifest hrefs are resolved relative to the OPF directory; check "
+            "the OPF location and the manifest hrefs."
+        )
 
     return {
         "format": "epub",
