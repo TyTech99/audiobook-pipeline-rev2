@@ -226,3 +226,13 @@ def test_declared_emotion_vector_clamps_and_length():
     v = run.declared_emotion_vector()
     assert v[0] == 1.2
     del os.environ["RECIPE_EMOTION_VECTOR"]
+
+
+def test_opening_text_is_one_flowing_sentence():
+    # #116: the composed opening credits must not leave a standalone
+    # attribution-like fragment ("By Arthur Bryant.") — the model
+    # inserted a spurious "quote" at that boundary.
+    text = run.compose_opening_text("Unfinished Victory", "Arthur Bryant")
+    assert text == "Unfinished Victory by Arthur Bryant, an audiobook."
+    assert ". By " not in text
+    assert ". An audiobook" not in text

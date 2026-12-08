@@ -550,6 +550,17 @@ def load_script(input_dir: pathlib.Path) -> dict[str, Any]:
     return script
 
 
+def compose_opening_text(title: str, author: str) -> str:
+    """Opening credits as one flowing sentence (#116).
+
+    A standalone attribution-like fragment ("By Arthur Bryant.") was
+    observed to trigger a spurious inserted "quote" from the TTS model;
+    the reflow keeps the title, author and "an audiobook" in a single
+    sentence with no sentence break after the author.
+    """
+    return f"{title} by {author}, an audiobook."
+
+
 def main() -> int:
     start_time = time.time()
     log.info("Recipe starting: input=%s output=%s", INPUT_DIR, OUTPUT_DIR)
@@ -704,7 +715,7 @@ def main() -> int:
     # single-chunk chains, no direction (the reference's own delivery).
     credits_dir = pathlib.Path(temp_dir) / "credits"
     credits_dir.mkdir(parents=True, exist_ok=True)
-    opening_text = f"{title}. By {author}. An audiobook."
+    opening_text = compose_opening_text(title, author)
     closing_text = f"Thank you for listening to {title}."
     opening_wav = credits_dir / "opening.wav"
     closing_wav = credits_dir / "closing.wav"
