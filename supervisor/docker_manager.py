@@ -82,7 +82,7 @@ class DockerProbeRunner(ProbeRunner):
             "name": name,
             "detach": True,
             "environment": env,
-            "restart_policy": {"Name": "no"},
+            "restart_policy": {"Name": "unless-stopped"},
             "volumes": volumes,
             "network_mode": "host",
         }
