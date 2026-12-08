@@ -212,3 +212,26 @@ def test_prep_worker_passes_a_foreign_pinned_job_back():
     assert worker.claim_job(timeout=0) is None
     assert worker.redis.pushed[0][0] == "prep:pending"
     assert worker.redis.removed[0][0] == "prep:processing"
+
+
+def test_heartbeat_reports_pinned_pending_counts(app):
+    key = _invite(app, "pin-hb-node")
+    _register(app, "pin-hb-node", key)
+    worker_id = _register_worker(app, "pin-hb-node", key, str(uuid4()))
+    _submit(app, target_worker=worker_id, bypass_constraints=["working_hours"])
+    _submit(app, target_worker=worker_id)  # pinned, but no bypass
+
+    other_key = _invite(app, "pin-hb-other")
+    _register(app, "pin-hb-other", other_key)
+    other_worker = _register_worker(app, "pin-hb-other", other_key, str(uuid4()))
+    _submit(app, target_worker=other_worker, bypass_constraints=["working_hours"])
+
+    response = app.post(
+        "/api/v1/nodes/pin-hb-node/heartbeat",
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["queue_depths"]["prep"] == 3
+    assert body["pinned_pending"] == {"prep": 1, "convert": 0}
+    assert body["server_time"]

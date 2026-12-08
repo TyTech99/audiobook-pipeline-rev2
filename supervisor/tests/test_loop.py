@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -67,6 +69,110 @@ class FakeRunner(ProbeRunner):
         self.runs.append((name, image, env, timeout))
         self.already.add(name)
         return self.code
+
+
+class _RecordingDocker:
+    """Only the loop's spawn decisions matter for the #107 tests."""
+
+    def __init__(self):
+        self.started = []
+        self.probes = []
+
+    def start_worker(self, worker_type):
+        self.started.append(worker_type)
+
+    def start_probe(self, probe_id, worker_type):
+        self.probes.append((probe_id, worker_type))
+
+    def check_idle(self, depths, now):
+        pass
+
+    def check_worker_images(self, depths):
+        pass
+
+
+def _spawn_decisions(conf, *bodies):
+    """Run one loop tick per heartbeat body and return the workers started."""
+    ticks = {"n": 0}
+
+    def handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"coordinator_id": "coord-1"})
+        if path.endswith("/register"):
+            return httpx.Response(200, json={"state": "commissioned"})
+        if path.endswith("/heartbeat"):
+            body = bodies[min(ticks["n"], len(bodies) - 1)]
+            ticks["n"] += 1
+            return httpx.Response(200, json=body)
+        return httpx.Response(500)
+
+    client = CoordinatorClient(conf, httpx.Client(transport=Scripted(handler)))
+    docker = _RecordingDocker()
+    steps = {"n": 0}
+
+    def stop():
+        steps["n"] += 1
+        return steps["n"] > len(bodies)
+
+    from typing import cast
+
+    run_loop(client, cast(DockerManager, docker), sleep=lambda: None, stop=stop, hardware={"cpu": 2, "ram_gb": 4, "gpu": None})
+    return docker.started
+
+
+def test_register_sends_node_mode():
+    posted = []
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"coordinator_id": "coord-1"})
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={"state": "commissioned"})
+
+    client = CoordinatorClient(settings(mode="prototype"), httpx.Client(transport=Scripted(handler)))
+    client.register({"cpu": 2, "ram_gb": 4, "gpu": None})
+    assert posted[0]["mode"] == "prototype"
+    assert posted[0]["queues"] == ["prep"]
+
+
+WINDOW = {"enabled": True, "start": "22:00", "end": "08:00", "timezone": "UTC"}
+
+
+def test_production_outside_hours_does_not_spawn():
+    body = {"queue_depths": {"prep": 2}, "pinned_pending": {"prep": 0}, "server_time": "2026-12-08T14:00:00+00:00"}
+    assert _spawn_decisions(settings(working_hours=WINDOW), body) == []
+
+
+def test_production_inside_hours_spawns():
+    body = {"queue_depths": {"prep": 2}, "pinned_pending": {"prep": 0}, "server_time": "2026-12-08T23:00:00+00:00"}
+    assert _spawn_decisions(settings(working_hours=WINDOW), body) == ["prep"]
+
+
+def test_pinned_bypass_spawns_outside_hours_but_needs_depth_in_production():
+    outside = "2026-12-08T14:00:00+00:00"
+    with_depth = {"queue_depths": {"prep": 2}, "pinned_pending": {"prep": 1}, "server_time": outside}
+    without_depth = {"queue_depths": {"prep": 0}, "pinned_pending": {"prep": 1}, "server_time": outside}
+    assert _spawn_decisions(settings(working_hours=WINDOW), with_depth) == ["prep"]
+    assert _spawn_decisions(settings(working_hours=WINDOW), without_depth) == []
+
+
+def test_prototype_spawns_only_for_pinned_jobs():
+    inside = "2026-12-08T23:00:00+00:00"
+    ordinary = {"queue_depths": {"prep": 5}, "pinned_pending": {"prep": 0}, "server_time": inside}
+    pinned = {"queue_depths": {"prep": 0}, "pinned_pending": {"prep": 1}, "server_time": inside}
+    conf = settings(mode="prototype")
+    assert _spawn_decisions(conf, ordinary) == []
+    assert _spawn_decisions(conf, pinned) == ["prep"]
+
+
+def test_hours_active_handles_a_window_crossing_midnight():
+    from supervisor.config import hours_active
+
+    assert hours_active(WINDOW, "2026-12-08T23:30:00+00:00") is True
+    assert hours_active(WINDOW, "2026-12-08T02:30:00+00:00") is True
+    assert hours_active(WINDOW, "2026-12-08T12:30:00+00:00") is False
+    assert hours_active({"enabled": False}, "2026-12-08T12:30:00+00:00") is True
 
 
 def test_identity_mismatch_does_not_send_the_key():

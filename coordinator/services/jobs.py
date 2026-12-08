@@ -713,3 +713,29 @@ def queue_depths(redis_client: redis.Redis) -> dict:
         "convert_processing": redis_client.llen(CONVERT_PROCESSING),
         "failed": redis_client.llen(FAILED_QUEUE),
     }
+
+
+def pinned_pending_counts(conn: Connection, node_id: str) -> dict:
+    """#107: submitted pinned jobs with a working_hours bypass for this node.
+
+    A pin names a worker, not a node, so resolve it through the workers table.
+    The supervisor uses these counts to spawn a container for a canary job even
+    when the node's working window is closed (and, in prototype mode, only for
+    such jobs). The bypass is not enforced anywhere else yet.
+    """
+    rows = conn.execute(
+        """
+        SELECT j.type AS queue, count(*) AS n
+        FROM jobs j
+        JOIN workers w ON w.worker_id::text = j.target_worker
+        WHERE j.status = 'submitted'
+          AND w.node_id = %s
+          AND j.bypass_constraints ? 'working_hours'
+        GROUP BY j.type
+        """,
+        (node_id,),
+    ).fetchall()
+    counts = {"prep": 0, "convert": 0}
+    for row in rows:
+        counts[row["queue"]] = int(row["n"])
+    return counts
