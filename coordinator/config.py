@@ -4,13 +4,14 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 _ENV = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def expand_env(value):
+def expand_env(value: Any) -> Any:
     if isinstance(value, str):
         return _ENV.sub(lambda match: os.environ.get(match.group(1), ""), value)
     if isinstance(value, list):
@@ -39,6 +40,8 @@ class Settings:
     # #125: how long a claim lease stays valid without renewal.
     claim_lease_seconds: int = 120
     raw: dict = field(default_factory=dict)
+    # #106: preshared agent key(s), kept separate from the operator keys.
+    agent_api_keys: list[str] = field(default_factory=list)
 
     def redis_url(self) -> str:
         password = self.redis_password
@@ -71,6 +74,7 @@ def load_settings(path: str | Path) -> Settings:
     return Settings(
         coordinator_id=coordinator_id,
         operator_api_keys=keys,
+        agent_api_keys=[key for key in (auth.get("agent_api_keys") or []) if key],
         postgres_dsn=dsn,
         redis_host=str(redis_cfg.get("host") or "127.0.0.1"),
         redis_port=int(redis_cfg.get("port") or 6379),

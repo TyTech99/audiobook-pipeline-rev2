@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     job_id uuid PRIMARY KEY,
     type text NOT NULL,
     status text NOT NULL,
+    -- #106: the principal whose key submitted the job ("operator" or "agent").
+    owner text,
     input_format text,
     input_url text,
     package_url text,
@@ -65,6 +67,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs (status);
 CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs (created_at DESC);
+
+-- Existing deployments predate the owner column; CREATE TABLE IF NOT EXISTS
+-- does not alter them, so add it idempotently on every schema apply.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner text;
 
 -- #125: durable claim binding a job to the node/worker that claimed it.
 -- One active claim per job; re-claiming overwrites the row, which is how a

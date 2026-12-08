@@ -8,7 +8,16 @@ from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFi
 from jsonschema import Draft7Validator
 from psycopg import Connection
 
-from coordinator.auth import Principal, get_conn, get_principal, require_operator
+from coordinator.auth import (
+    ARTIFACTS_READ,
+    JOBS_READ,
+    JOBS_WRITE,
+    Principal,
+    get_conn,
+    get_principal,
+    require_operator,
+    require_scope,
+)
 from coordinator.errors import ApiError
 from coordinator.routers.schemas import JobClaimIn, JobCompleteIn, JobProgressIn, JobStartIn, JobSubmitIn
 from coordinator.services import jobs as job_service
@@ -69,10 +78,12 @@ def submit_job(
     body: JobSubmitIn,
     request: Request,
     _schema: None = Depends(validate_job_schema),
-    _: Principal = Depends(require_operator),
+    principal: Principal = Depends(require_scope(JOBS_WRITE)),
     conn: Connection = Depends(get_conn),
 ):
-    payload = job_service.submit_job(conn, body.model_dump(), request.app.state.settings, request.app.state.redis)
+    payload = job_service.submit_job(
+        conn, body.model_dump(), request.app.state.settings, request.app.state.redis, principal
+    )
     return Response(
         content=__import__("json").dumps(payload),
         media_type="application/json",
@@ -87,7 +98,7 @@ def list_jobs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     customer_id: str | None = None,
-    _: Principal = Depends(require_operator),
+    _: Principal = Depends(require_scope(JOBS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     return job_service.list_jobs(conn, status, limit, offset, customer_id)
@@ -96,7 +107,7 @@ def list_jobs(
 @router.get("/{job_id}")
 def get_job(
     job_id: UUID,
-    _: Principal = Depends(require_operator),
+    _: Principal = Depends(require_scope(JOBS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     # #125 item 5: broad node job reads removed — the claim endpoint returns
@@ -181,7 +192,7 @@ def cancel_job(
 @router.get("/{job_id}/artifacts")
 def list_job_artifacts(
     job_id: UUID,
-    _: Principal = Depends(require_operator),
+    _: Principal = Depends(require_scope(ARTIFACTS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     """List a job's downloadable artifacts (#57)."""
@@ -192,7 +203,7 @@ def list_job_artifacts(
 def download_job_artifact(
     job_id: UUID,
     filename: str,
-    _: Principal = Depends(require_operator),
+    _: Principal = Depends(require_scope(ARTIFACTS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     """Download one artifact as an attachment (#57)."""

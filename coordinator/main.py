@@ -40,6 +40,7 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.redis = client
         app.state.settings = settings
         app.state.operator_hashes = [hash_key_fn(key) for key in settings.operator_api_keys]
+        app.state.agent_hashes = [hash_key_fn(key) for key in settings.agent_api_keys]
 
         # Start job reaper as background task
         visibility_timeout = int(settings.raw.get("job", {}).get("visibility_timeout_seconds") or 2700)
