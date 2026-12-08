@@ -13,8 +13,12 @@ JOBS_WRITE = "jobs:write"
 JOBS_READ = "jobs:read"
 ARTIFACTS_READ = "artifacts:read"
 ADMIN_ALL = "admin:all"
+# #107: pinning and constraint bypass are operator-only. Agent keys never get
+# this scope — a customer pin is a targeted-DoS primitive and a bypass burns
+# GPU outside configured hours.
+PIN_JOBS = "jobs:pin"
 
-ALL_SCOPES = frozenset({JOBS_WRITE, JOBS_READ, ARTIFACTS_READ, ADMIN_ALL})
+ALL_SCOPES = frozenset({JOBS_WRITE, JOBS_READ, ARTIFACTS_READ, ADMIN_ALL, PIN_JOBS})
 AGENT_SCOPES = frozenset({JOBS_WRITE, JOBS_READ, ARTIFACTS_READ})
 NODE_SCOPES = frozenset()
 

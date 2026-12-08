@@ -12,6 +12,7 @@ from coordinator.auth import (
     ARTIFACTS_READ,
     JOBS_READ,
     JOBS_WRITE,
+    PIN_JOBS,
     Principal,
     get_conn,
     get_principal,
@@ -81,6 +82,11 @@ def submit_job(
     principal: Principal = Depends(require_scope(JOBS_WRITE)),
     conn: Connection = Depends(get_conn),
 ):
+    # #107: reject at request validation, before dispatch. require_scope keeps
+    # its pre-existing 401 for a key that lacks an ordinary scope; pin fields
+    # have their own operator-only gate and answer 403.
+    if (body.target_worker is not None or body.bypass_constraints is not None) and PIN_JOBS not in principal.scopes:
+        raise ApiError(403, "forbidden", "jobs:pin scope required to pin a job or bypass constraints")
     payload = job_service.submit_job(
         conn, body.model_dump(), request.app.state.settings, request.app.state.redis, principal
     )

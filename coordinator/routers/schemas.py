@@ -21,6 +21,7 @@ class RegisterIn(BaseModel):
     queues: list[str]
     hardware: dict
     working_hours: WorkingHoursIn
+    mode: str = Field(default="production", description="prototype | production (#107): prototype nodes only claim pinned jobs")
 
 
 class PatchIn(BaseModel):
@@ -68,6 +69,14 @@ class JobSubmitIn(BaseModel):
     )
     metadata: dict = Field(default_factory=dict)
     page_range: list[int] | None = Field(default=None, description="Optional 1-based inclusive page range [start, end] for PDF processing")
+    target_worker: str | None = Field(
+        default=None,
+        description="#107 operator-only: worker_id pinned to this job; only that worker may claim it",
+    )
+    bypass_constraints: list[str] | None = Field(
+        default=None,
+        description="#107 operator-only: constraints to bypass; valid only on a pinned job ('working_hours' is forward-compatible plumbing, not yet enforced)",
+    )
 
 
 class JobProgressIn(BaseModel):

@@ -268,6 +268,15 @@ class TTSWorker:
             return None
         job = json.loads(result)
         job_id = job.get("job_id")
+        # #107: a pinned job rides the normal queue. If it targets another
+        # worker, put the exact popped message back and let that worker take
+        # it; the coordinator still enforces the pin on the claim call.
+        target = job.get("target_worker")
+        if target and str(target) != str(self.worker_id):
+            logger.info("Skipping job %s pinned to worker %s", job_id, target)
+            self.redis.rpush("convert:pending", result)
+            self.redis.lrem("convert:processing", 1, result)
+            return None
         # #125 P5 (COS ruling 2026-12-05): claim with the coordinator. It
         # issues the token and returns the authoritative job row (#125 item
         # 5 — no broad node read needed). The Redis job:claims hset stays:

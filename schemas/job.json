@@ -40,6 +40,15 @@
       "type": "array",
       "items": { "type": "integer" },
       "description": "Optional 1-based inclusive page range [start, end] for PDF processing."
+    },
+    "target_worker": {
+      "type": "string",
+      "description": "#107 operator-only: worker_id pinned to this job; only that worker may claim it."
+    },
+    "bypass_constraints": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["working_hours"] },
+      "description": "#107 operator-only: constraints to bypass; valid only on a pinned job (working_hours is forward-compatible plumbing, not yet enforced)."
     }
   }
 }
