@@ -343,4 +343,4 @@ External dependencies for production use:
 - [docs/data-models/job-schema.md](docs/data-models/job-schema.md): job payload and state machine
 - [docs/architecture/overview.md](docs/architecture/overview.md): system design
 - [docs/architecture/commissioning.md](docs/architecture/commissioning.md): node lifecycle
-- [docs/accessibility.md](docs/accessibility.md): accessibility posture and WCAG 2.1 AA target for a future web UX
+- [ACCESSIBILITY.md](ACCESSIBILITY.md): accessibility posture and WCAG 2.1 AA target for a future web UX
