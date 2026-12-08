@@ -4,6 +4,7 @@
 services:
   redis:
     image: redis:7
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
     ports:
       - "127.0.0.1:6379:6379"
@@ -11,6 +12,7 @@ services:
       - redis-data:/data
   postgres:
     image: postgres:16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: audiobook
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -23,6 +25,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/coordinator.Dockerfile
+    restart: unless-stopped
     environment:
       COORDINATOR_ID: ${COORDINATOR_ID}
       API_KEY_OPERATOR: ${API_KEY_OPERATOR}
