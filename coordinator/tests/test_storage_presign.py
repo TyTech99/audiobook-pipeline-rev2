@@ -1,0 +1,363 @@
+"""#124 P2: coordinator-issued presigned S3/MinIO URLs.
+
+The coordinator issues short-lived, per-object presigned URLs at claim time
+(not STS AssumeRole). Workers receive runtime-only URLs scoped to the job's
+assigned prefixes; the coordinator's service credential never leaves the
+coordinator.
+
+Tests run against a loopback PG/Redis (same harness as the rest of the
+coordinator suite) with S3 configured in the settings. boto3's
+generate_presigned_url is offline — no live MinIO is needed.
+"""
+
+import os
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from coordinator.config import Settings
+from coordinator.main import create_app
+
+DSN = os.environ.get(
+    "DATABASE_URL",
+    "postgresql://audiobook:***@127.0.0.1:5432/audiobook_test",
+)
+
+OP = {"Authorization": "Bearer operator-secret"}
+HOURS = {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"}
+
+
+def _settings() -> Settings:
+    return Settings(
+        coordinator_id="coord-test",
+        operator_api_keys=["operator-secret"],
+        postgres_dsn=DSN,
+        redis_host=os.environ.get("REDIS_HOST", "127.0.0.1"),
+        redis_port=6379,
+        redis_password=os.environ.get("REDIS_PASSWORD", ""),
+        redis_db=0,
+        s3_endpoint="http://127.0.0.1:9000",
+        s3_bucket="test-bucket",
+        s3_access_key="test-access",
+        s3_secret_key="test-secret",
+        s3_region="us-east-1",
+        heartbeat_timeout_seconds=120,
+        probe_timeout_seconds=90,
+    )
+
+
+@pytest.fixture(scope="module")
+def s3_app():
+    application = create_app(_settings())
+    with TestClient(application) as client:
+        yield client
+
+
+@pytest.fixture
+def clean_db(s3_app):
+    pool = s3_app.app.state.pool
+    redis_client = s3_app.app.state.redis
+    with pool.connection() as conn:
+        conn.execute("TRUNCATE jobs, nodes, workers, probes CASCADE")
+        conn.commit()
+    redis_client.flushdb()
+    yield
+
+
+def _invite(client, node_id, queues=("prep", "convert")):
+    response = client.post(
+        "/api/v1/nodes",
+        headers=OP,
+        json={
+            "node_id": node_id,
+            "display_name": node_id,
+            "allowed_queues": list(queues),
+            "working_hours": HOURS,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _register_node(client, node_id, key, queues=("prep", "convert")):
+    response = client.post(
+        f"/api/v1/nodes/{node_id}/register",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "queues": list(queues),
+            "hardware": {"cpu": 4, "ram_gb": 16, "gpu": None},
+            "working_hours": HOURS,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _register_worker(client, node_id, key, worker_type, worker_id=None):
+    response = client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "worker_id": worker_id or str(uuid4()),
+            "node_id": node_id,
+            "type": worker_type,
+            "queues": ["prep"] if worker_type == "prep" else ["convert"],
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _submit_prep_job(client, input_url="s3://test-bucket/submissions/x/source.pdf"):
+    response = client.post(
+        "/api/v1/jobs",
+        headers=OP,
+        json={"type": "prep", "input_format": "pdf", "input_url": input_url, "metadata": {}},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["job_id"]
+
+
+def _claim(client, node_key, job_id, worker_id):
+    response = client.post(
+        f"/api/v1/jobs/{job_id}/claim",
+        headers={"Authorization": f"Bearer {node_key}"},
+        json={"worker_id": worker_id},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _presign(client, node_key, job_id, objects, claim_token=None):
+    body = {"objects": objects}
+    if claim_token is not None:
+        body["claim_token"] = claim_token
+    return client.post(
+        f"/api/v1/jobs/{job_id}/presign",
+        headers={"Authorization": f"Bearer {node_key}"},
+        json=body,
+    )
+
+
+@pytest.fixture
+def prep_claim(s3_app, clean_db):
+    """A claimed prep job with a node key."""
+    client = s3_app
+    node_id = "node-presign"
+    invite = _invite(client, node_id)
+    key = invite["node_api_key"]
+    _register_node(client, node_id, key)
+    worker_id = str(uuid4())
+    _register_worker(client, node_id, key, "prep", worker_id)
+    job_id = _submit_prep_job(client)
+    claim = _claim(client, key, job_id, worker_id)
+    return {"client": client, "node_id": node_id, "key": key, "job_id": job_id, "claim": claim, "worker_id": worker_id}
+
+
+def test_presign_get_url_for_submission_prefix(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "get"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    urls = response.json()["urls"]
+    assert len(urls) == 1
+    assert urls[0]["key"] == f"submissions/{job_id}/source.pdf"
+    assert urls[0]["method"] == "get"
+    assert "test-bucket" in urls[0]["url"]
+    assert "submissions/" in urls[0]["url"]
+    assert urls[0]["expires_in"] > 0
+
+
+def test_presign_put_url_for_package_prefix(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"packages/{job_id}/bundle.zip", "method": "put"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    urls = response.json()["urls"]
+    assert urls[0]["method"] == "put"
+    assert "packages/" in urls[0]["url"]
+
+
+def test_presign_rejects_key_outside_job_prefixes(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{uuid4()}/source.pdf", "method": "get"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_presign_rejects_audio_prefix_for_prep_job(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"audio/{job_id}/out.m4b", "method": "put"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_presign_requires_claim_token(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "get"}],
+    )
+    assert response.status_code == 409, response.text
+
+
+def test_presign_rejects_stale_claim_token(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "get"}],
+        claim_token="not-the-real-token",
+    )
+    assert response.status_code == 409, response.text
+
+
+def test_presign_rejects_operator_principal(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = client.post(
+        f"/api/v1/jobs/{job_id}/presign",
+        headers=OP,
+        json={"objects": [{"key": f"submissions/{job_id}/source.pdf", "method": "get"}]},
+    )
+    assert response.status_code == 401, response.text
+
+
+def test_presign_multipart_part_url(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"packages/{job_id}/bundle.zip", "method": "put", "part_number": 1, "upload_id": "upload-123"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    urls = response.json()["urls"]
+    assert "partNumber" in urls[0]["url"]
+
+
+def test_presign_multipart_part_requires_upload_id(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"packages/{job_id}/bundle.zip", "method": "put", "part_number": 1}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_presign_get_rejects_part_number(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "get", "part_number": 1, "upload_id": "u"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_presign_rejects_out_of_bounds_expires_in(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "get", "expires_in": 10}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_presign_rejects_unknown_method(prep_claim):
+    client = prep_claim["client"]
+    job_id = prep_claim["job_id"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        job_id,
+        [{"key": f"submissions/{job_id}/source.pdf", "method": "delete"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_presign_503_when_storage_not_configured(s3_app, clean_db):
+    """A settings object without S3 configured returns 503."""
+    client = s3_app
+    node_id = "node-no-s3"
+    invite = _invite(client, node_id)
+    key = invite["node_api_key"]
+    _register_node(client, node_id, key)
+    worker_id = str(uuid4())
+    _register_worker(client, node_id, key, "prep", worker_id)
+    job_id = _submit_prep_job(client)
+    claim = _claim(client, key, job_id, worker_id)
+
+    # Flip the app's settings to an unconfigured one for this test only.
+    original = client.app.state.settings
+    from coordinator.config import Settings
+
+    client.app.state.settings = Settings(
+        coordinator_id=original.coordinator_id,
+        operator_api_keys=original.operator_api_keys,
+        postgres_dsn=original.postgres_dsn,
+        redis_host=original.redis_host,
+        redis_port=original.redis_port,
+        redis_password=original.redis_password,
+        redis_db=original.redis_db,
+        s3_endpoint="",
+        s3_bucket="",
+        s3_access_key="",
+        s3_secret_key="",
+        s3_region="us-east-1",
+    )
+    try:
+        response = _presign(
+            client,
+            key,
+            job_id,
+            [{"key": f"submissions/{job_id}/source.pdf", "method": "get"}],
+            claim_token=claim["claim_token"],
+        )
+        assert response.status_code == 503, response.text
+    finally:
+        client.app.state.settings = original
