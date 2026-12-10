@@ -16,7 +16,13 @@ import redis
 from package_contract import build_manifest
 from worker.common.llm_client import llm_settings_from_mapping
 from worker.common.settings import flatten_worker_settings
-from worker.common.storage import download_bytes, upload_package_dir
+from worker.common.storage import (
+    _s3_key,
+    download_bytes,
+    presign_job_objects,
+    put_presigned,
+    upload_package_dir,
+)
 from worker.prep.cover import get_cover
 from worker.prep.epub_builder import build_epub
 from worker.prep.epub_parser import classify_epub_item, parse_epub
@@ -72,6 +78,34 @@ class PrepWorker:
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
+
+    def _presign(self, job: dict, objects: list[dict]) -> dict[str, str]:
+        """Runtime-only per-object URLs from the claim-bound coordinator endpoint."""
+        return presign_job_objects(
+            self.coordinator_url,
+            self.api_key,
+            str(job["job_id"]),
+            objects,
+            job.get("_claim_token") or self._active_claim_token,
+            self.http,
+        )
+
+    def _s3_get_map(self, job: dict, uris: list[str]) -> dict[str, str]:
+        urls = self._presign(job, [{"key": _s3_key(uri), "method": "get"} for uri in uris])
+        return {uri: urls[_s3_key(uri)] for uri in uris}
+
+    def _upload_package_s3(
+        self, job: dict, output_prefix: str, files: dict[str, bytes | str]
+    ) -> str:
+        """Upload the prep bundle with presigned PUTs; report its s3:// prefix."""
+        bucket, _, prefix = output_prefix[len("s3://"):].partition("/")
+        prefix = prefix.rstrip("/")
+        uris = {f"s3://{bucket}/{prefix}/{name}": data for name, data in files.items()}
+        urls = self._presign(job, [{"key": _s3_key(uri), "method": "put"} for uri in uris])
+        for uri, data in uris.items():
+            content = data.encode() if isinstance(data, str) else data
+            put_presigned(urls[_s3_key(uri)], content, self.http)
+        return f"s3://{bucket}/{prefix}/"
 
     def _start_job_heartbeat(self, job_id: str) -> None:
         """Start a background thread that updates the worker heartbeat in
@@ -254,7 +288,8 @@ class PrepWorker:
         self.report_progress(job_id, {"stage": "downloading", "percent": 0})
 
         logger.info("Downloading input: %s", input_url)
-        data = download_bytes(input_url, http_client=self.http)
+        presigned = self._s3_get_map(job, [input_url]) if input_url.startswith("s3://") else None
+        data = download_bytes(input_url, http_client=self.http, presigned=presigned)
         logger.info("Downloaded %d bytes", len(data))
         self.check_cancelled(job_id)
         self.report_progress(job_id, {"stage": "parsing", "percent": 5})
@@ -633,10 +668,10 @@ class PrepWorker:
         )
         package_files["manifest.json"] = json.dumps(manifest)
         package["manifest"] = manifest
-        package_url = upload_package_dir(
-            output_prefix,
-            package_files,
-        )
+        if output_prefix.startswith("s3://"):
+            package_url = self._upload_package_s3(job, output_prefix, package_files)
+        else:
+            package_url = upload_package_dir(output_prefix, package_files)
 
         self.http.post(
             f"{self.coordinator_url}/jobs/{job_id}/complete",

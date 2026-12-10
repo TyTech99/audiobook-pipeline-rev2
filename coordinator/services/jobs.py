@@ -46,17 +46,38 @@ def _artifact_dir(row: dict) -> str | None:
     """Local directory holding a job's artifacts (audio output first, else package).
 
     Workers report package_url/output_url as bare absolute paths, while the
-    API's own submit path (convert jobs) stores file:// URLs — accept both,
-    reject anything non-local (s3://, https://, relative paths).
+    API's own submit path (convert jobs) stores file:// URLs — accept both.
+    s3:// artifacts are resolved through the storage module instead (#124 P4),
+    as are https:// and relative paths.
     """
     url = row["output_url"] or row["package_url"]
-    if not url:
+    if not url or url.startswith("s3://"):
         return None
     if url.startswith("file://"):
         url = url[len("file://"):]
     if not os.path.isabs(url):
         return None
     return url.rstrip("/") + "/"
+
+
+def _s3_artifact_prefix(row: dict, job_id) -> str | None:
+    """The s3:// prefix this job's artifacts must live under, or None.
+
+    A prep job publishes packages/{job_id}/, a convert job publishes
+    audio/{job_id}/. Anything outside its own prefix is rejected — the same
+    containment rule #125 P4 applies to local paths.
+    """
+    url = row["output_url"] or row["package_url"] or ""
+    if not url.startswith("s3://"):
+        return None
+    bucket, _, key = url[len("s3://"):].partition("/")
+    if not bucket or not key:
+        raise ApiError(400, "invalid_request", "invalid s3:// artifact URL")
+    subdir = "audio" if row["type"] == "convert" else "packages"
+    prefix = f"{subdir}/{job_id}/"
+    if not key.startswith(prefix):
+        raise ApiError(400, "artifact_path_outside_prefix", "artifact URL is outside this job's prefix")
+    return f"s3://{bucket}/{prefix}"
 
 
 def _artifact_within_job_prefix(url: str | None, subdir: str, job_id) -> bool:
@@ -70,6 +91,9 @@ def _artifact_within_job_prefix(url: str | None, subdir: str, job_id) -> bool:
     """
     if not url:
         return True
+    if url.startswith("s3://"):
+        _, _, key = url[len("s3://"):].partition("/")
+        return key.startswith(f"{subdir}/{job_id}/")
     path = url
     if path.startswith("file://"):
         path = path[len("file://"):]
@@ -92,9 +116,32 @@ def _artifact_components(filename: str) -> list[str] | None:
     return parts
 
 
-def list_artifacts(conn: Connection, job_id) -> dict:
-    """List downloadable artifacts for a job (#57)."""
+def list_artifacts(conn: Connection, job_id, settings=None) -> dict:
+    """List downloadable artifacts for a job (#57, #124 P4).
+
+    s3:// jobs are listed from their coordinator-scoped prefix; local jobs
+    keep the original directory walk.
+    """
     row = _load_job(conn, job_id)
+    s3_prefix = _s3_artifact_prefix(row, job_id)
+    if s3_prefix is not None:
+        from coordinator.services import storage as storage_service
+
+        _, _, key_prefix = s3_prefix[len("s3://"):].partition("/")
+        artifacts = []
+        for obj in storage_service.list_objects(settings, s3_prefix):
+            rel = obj["key"][len(key_prefix):] if obj["key"].startswith(key_prefix) else obj["key"]
+            if not rel:
+                continue
+            artifacts.append(
+                {
+                    "filename": rel,
+                    "size_bytes": obj["size_bytes"],
+                    "media_type": _media_type(rel),
+                    "url": f"/api/v1/jobs/{job_id}/artifacts/{rel}",
+                }
+            )
+        return {"job_id": str(job_id), "status": row["status"], "artifacts": artifacts}
     directory = _artifact_dir(row)
     if directory is None or not os.path.isdir(directory):
         raise ApiError(404, "artifacts_not_found", "no artifacts available for this job")
@@ -115,21 +162,33 @@ def list_artifacts(conn: Connection, job_id) -> dict:
     return {"job_id": str(job_id), "status": row["status"], "artifacts": artifacts}
 
 
-def get_artifact(conn: Connection, job_id, filename: str) -> tuple[str, str]:
-    """Resolve an artifact to (local_path, media_type) for download (#57).
+def get_artifact(conn: Connection, job_id, filename: str, settings=None) -> tuple[str, str, bool]:
+    """Resolve an artifact to (source, media_type, is_remote).
 
     Path components are restricted to [A-Za-z0-9._-] — no traversal, no
-    absolute paths, no hidden tricks.
+    absolute paths, no hidden tricks. For s3:// jobs the source is a
+    coordinator-issued presigned GET URL and the router redirects to it;
+    local jobs keep the original FileResponse path.
     """
     parts = _artifact_components(filename)
     if parts is None:
         raise ApiError(400, "invalid_request", "invalid artifact filename")
     row = _load_job(conn, job_id)
+    s3_prefix = _s3_artifact_prefix(row, job_id)
+    if s3_prefix is not None:
+        from coordinator.services import storage as storage_service
+
+        _, _, key_prefix = s3_prefix[len("s3://"):].partition("/")
+        key = key_prefix + "/".join(parts)
+        urls = storage_service.presign_objects(
+            settings, job_id, row["type"], [{"key": key, "method": "get"}]
+        )["urls"]
+        return urls[0]["url"], _media_type(parts[-1]), True
     directory = _artifact_dir(row)
     path = os.path.join(directory, *parts) if directory else None
     if path is None or not os.path.isfile(path):
         raise ApiError(404, "artifact_not_found", "artifact not found")
-    return path, _media_type(parts[-1])
+    return path, _media_type(parts[-1]), False
 
 PREP_QUEUE = "prep:pending"
 CONVERT_QUEUE = "convert:pending"
