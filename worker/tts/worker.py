@@ -69,6 +69,7 @@ class DockerRecipeRunner(RecipeRunner):
         poll_seconds: float = 5,
     ) -> int:
         import docker.types
+        from requests.exceptions import ConnectionError as RequestsConnectionError
         from requests.exceptions import ReadTimeout
 
         volumes = {
@@ -130,7 +131,12 @@ class DockerRecipeRunner(RecipeRunner):
                 try:
                     result = container.wait(timeout=poll_seconds)
                     break
-                except ReadTimeout:
+                # docker-py surfaces a wait(timeout=) expiry as either a
+                # requests ReadTimeout or a ConnectionError from the Unix
+                # socket pool ("Read timed out"). Both mean "not finished
+                # yet": check cancellation and keep polling until the
+                # deadline, never abort the job on the first short poll.
+                except (ReadTimeout, RequestsConnectionError):
                     if cancel_check is not None:
                         try:
                             cancel_check()
