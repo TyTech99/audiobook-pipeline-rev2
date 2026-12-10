@@ -1078,6 +1078,12 @@ def prime_selection(
     return None
 
 
+# #182: per-chunk retry budget. A chunk that fails all attempts fails the
+# job — there is no silence fallback (main() reports the failed segment
+# ids and exits 1).
+TTS_CHUNK_ATTEMPTS = 3
+
+
 def generate_chunk(model, text: str, output_wav: pathlib.Path, instruct: str, seed: int, prime_wav: pathlib.Path | None = None, prime_text: str | None = None) -> None:
     """Synthesize a single text chunk to a WAV file.
 
@@ -1146,11 +1152,12 @@ def _run_chain(
 
     Chunks within the chain run in order; every chunk after the first
     primes from the previous chunk's tail when priming is enabled and a
-    clean silence-aligned cut exists. A failed chunk ships its error and
-    the NEXT chunk re-anchors to the canonical reference — never prime
-    from silence or a damaged tail. Returns ({idx: error_or_None},
-    priming counters) — the counters are measured evidence for the QC
-    report, never assertions.
+    clean silence-aligned cut exists. Each chunk gets up to
+    TTS_CHUNK_ATTEMPTS attempts (#182); one that fails every attempt
+    ships its error and the NEXT chunk re-anchors to the canonical
+    reference — never prime from silence or a damaged tail. Returns
+    ({idx: error_or_None}, priming counters) — the counters are measured
+    evidence for the QC report, never assertions.
     """
     import torch
     import torchaudio
@@ -1180,15 +1187,31 @@ def _run_chain(
                 )
                 prime_wav, prime_text = tail_wav, f"{SYSTEM_PROMPT}{ENDOFPROMPT}{tail_text}"
                 counts["tail_prime" if kind == "tail" and start else "full_chunk_prime"] += 1
-        try:
-            generate_chunk(model, text, pathlib.Path(out_path), instruct, seed, prime_wav, prime_text)
-            results[idx] = None
-            # The next chunk primes from THIS chunk's rendered audio and
-            # its own fragments (the composed text is the transcript).
-            data, sample_rate = torchaudio.load(str(out_path))
-            prev = (data.squeeze(0).tolist(), int(sample_rate), fragments)
-        except Exception as exc:  # noqa: BLE001 - per-chunk fallback
-            results[idx] = str(exc)
+        # #182: up to TTS_CHUNK_ATTEMPTS attempts per chunk. A chunk that
+        # fails every attempt ships its error and the NEXT chunk re-anchors
+        # to the canonical reference — never prime from silence or a
+        # damaged tail. main() fails the job on any surviving error; there
+        # is no silence fallback.
+        last_exc: Exception | None = None
+        for attempt in range(1, TTS_CHUNK_ATTEMPTS + 1):
+            try:
+                generate_chunk(model, text, pathlib.Path(out_path), instruct, seed, prime_wav, prime_text)
+                results[idx] = None
+                # The next chunk primes from THIS chunk's rendered audio and
+                # its own fragments (the composed text is the transcript).
+                data, sample_rate = torchaudio.load(str(out_path))
+                prev = (data.squeeze(0).tolist(), int(sample_rate), fragments)
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001 - per-chunk retry budget
+                last_exc = exc
+                if attempt < TTS_CHUNK_ATTEMPTS:
+                    log.warning(
+                        "Chunk %s attempt %d/%d failed (%s), retrying",
+                        pathlib.Path(out_path).name, attempt, TTS_CHUNK_ATTEMPTS, exc,
+                    )
+        if last_exc is not None:
+            results[idx] = str(last_exc)
             prev = None
             counts["re_anchor"] += 1
     return results, counts
@@ -1518,22 +1541,22 @@ def main() -> int:
     errors, prime_counts = synthesize_chains(chains, model_dir, flags, n_parallel, priming_enabled(), priming_tail_ms())
     synthesis_seconds = time.time() - synth_start
 
-    failed_segments = 0
-    for idx in range(total_segments):
-        if errors.get(idx) is not None:
-            failed_segments += 1
-            out_path = pathlib.Path(tasks[idx][2])
-            log.error("TTS failed for %s: %s", out_path.name, errors[idx])
-            # Silence fallback keeps the pipeline moving (segment order preserved)
-            make_silence_wav(out_path, 1.0, TTS_SAMPLE_RATE)
-
-    for name, idx, wav in (
-        ("Opening", opening_idx, opening_wav),
-        ("Closing", closing_idx, closing_wav),
-    ):
-        if errors.get(idx) is not None:
-            log.warning("%s credits TTS failed (%s), using silence", name, errors[idx])
-            make_silence_wav(wav, 2.0, TTS_SAMPLE_RATE)
+    # Failed chunks (#182): no silence fallback. A chunk that failed all
+    # TTS_CHUNK_ATTEMPTS attempts fails the job, and every failed segment —
+    # chapter chunks AND credits — is reported by id in failed_segments.
+    failed_segments = {
+        pathlib.Path(tasks[idx][3]).name: str(errors[idx])
+        for idx in range(len(tasks))
+        if errors.get(idx) is not None
+    }
+    if failed_segments:
+        for name, err in failed_segments.items():
+            log.error("TTS chunk failed after %d attempts: %s (%s)", TTS_CHUNK_ATTEMPTS, name, err)
+        log.error(
+            "Job failed: %d of %d chunks failed after %d attempts: %s",
+            len(failed_segments), len(tasks), TTS_CHUNK_ATTEMPTS, ", ".join(sorted(failed_segments)),
+        )
+        return 1
 
     # Assemble per-chapter WAVs in task order — deterministic regardless of
     # which worker synthesized which chunk.
@@ -1655,10 +1678,12 @@ def main() -> int:
         acx["measured"]["noise_floor_db"], acx["acx_compliant"],
     )
     # Per-segment synthesis failures with their reasons (#111): the count
-    # alone hid the cause; the recipe log dies with the container.
+    # alone hid the cause; the recipe log dies with the container. (#182:
+    # the job fails before QC when any chunk fails, so this is empty on
+    # success — kept for the report schema; index 3 is the output path.)
     segment_failures = {
-        pathlib.Path(tasks[idx][2]).name: str(errors[idx])
-        for idx in range(total_segments)
+        pathlib.Path(tasks[idx][3]).name: str(errors[idx])
+        for idx in range(len(tasks))
         if errors.get(idx) is not None
     }
 
