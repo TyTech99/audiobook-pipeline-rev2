@@ -153,21 +153,21 @@ class LLMClient:
         """
         if not self.settings.configured:
             raise LLMError("LLM_BASE_URL is not set")
-        if not self.settings.model:
-            raise LLMError("LLM_MODEL is not set")
+        # No model requirement: the endpoint serves whatever it has loaded.
 
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
 
         body: dict[str, Any] = {
-            "model": self.settings.model,
             "temperature": temperature,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
+        if self.settings.model:
+            body["model"] = self.settings.model
         if max_tokens:
             body["max_tokens"] = max_tokens
         try:
@@ -199,15 +199,13 @@ class LLMClient:
     ) -> dict[str, Any]:
         if not self.settings.configured:
             raise LLMError("LLM_BASE_URL is not set")
-        if not self.settings.model:
-            raise LLMError("LLM_MODEL is not set")
+        # No model requirement: the endpoint serves whatever it has loaded.
 
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
 
         body = {
-            "model": self.settings.model,
             "temperature": temperature,
             "messages": [
                 {"role": "system", "content": system},
@@ -215,6 +213,8 @@ class LLMClient:
             ],
             "response_format": {"type": "json_object"},
         }
+        if self.settings.model:
+            body["model"] = self.settings.model
         try:
             response = self.http.post(self.settings.chat_url(), headers=headers, json=body)
         except httpx.HTTPError as exc:
