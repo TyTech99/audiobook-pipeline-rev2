@@ -42,9 +42,23 @@ DEFAULT_QUALITY_PROFILE = "high"
 
 # Quality profiles: which logical artifacts a package must carry (issue #126
 # deliverable 2 — required/conditional/optional definitions).
+#
+# "required" is unconditional. "conditional" maps a logical artifact to a
+# manifest field and the value that triggers the requirement: an artifact is
+# required only when the prep worker declares that source/step was used.
+# Packages that do not declare the flag keep the old (backward-compatible)
+# behavior: the artifact is not demanded. "optional" artifacts are never
+# required, but are integrity-checked (and semantically checked where the
+# contract defines such a check) whenever present.
 QUALITY_PROFILES: dict[str, dict] = {
     "high": {
         "required": ("epub", "script", "page_ledger", "cover", "metadata", "llm_analysis"),
+        "conditional": {
+            "abbyy_quality": ("validation.abbyy_used", True),
+            "ocr_quality": ("validation.ocr_used", True),
+            "cleanup_log": ("validation.cleanup_performed", True),
+        },
+        "optional": ("fidelity_report", "pronunciations"),
     },
 }
 
@@ -322,6 +336,21 @@ def pronunciation_errors(script: dict, pronunciations: object) -> list[str]:
 # Admission gate (deliverables 5 and 7)
 # --------------------------------------------------------------------------
 
+def _condition_holds(manifest: dict, rule: tuple[str, object]) -> bool:
+    """True when a conditional artifact's declaring field equals its trigger.
+
+    Missing or malformed declarations never trigger a requirement, which
+    keeps pre-D2 packages admissible without changing their manifest.
+    """
+    field, expected = rule
+    value: object = manifest
+    for part in field.split("."):
+        if not isinstance(value, Mapping) or part not in value:
+            return False
+        value = value[part]
+    return value == expected
+
+
 def validate_package_files(files: Mapping[str, str | bytes]) -> list[Violation]:
     """Validate an in-memory package (filename -> content). Empty list = admitted."""
     violations: list[Violation] = []
@@ -357,7 +386,14 @@ def validate_package_files(files: Mapping[str, str | bytes]) -> list[Violation]:
         artifacts = {}
     else:
         if profile in QUALITY_PROFILES:
-            for logical in QUALITY_PROFILES[profile]["required"]:
+            definition = QUALITY_PROFILES[profile]
+            required = list(definition["required"])
+            for logical, rule in definition.get("conditional", {}).items():
+                if _condition_holds(manifest, rule):
+                    required.append(logical)
+            # "optional" artifacts are intentionally not added: they are
+            # integrity-checked by the loops below only when present.
+            for logical in required:
                 filename = artifacts.get(logical)
                 if filename is None:
                     violations.append(
