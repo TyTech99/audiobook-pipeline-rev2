@@ -12,21 +12,71 @@ import httpx
 def _local_path(url: str) -> pathlib.Path:
     if url.startswith("file://"):
         return pathlib.Path(url[len("file://"):])
-    if url.startswith("s3://"):
-        raise ValueError(
-            f"s3:// storage is not supported in this deployment; use file:// or an absolute path (got {url})"
-        )
     return pathlib.Path(url)
 
 
-def download_bytes(url: str, http_client: httpx.Client | None = None) -> bytes:
-    """Download a file from file://, an absolute path, or http(s)://."""
+def _s3_key(url: str) -> str:
+    """The object key of an s3://bucket/key URI."""
+    if not url.startswith("s3://"):
+        raise ValueError(f"not an s3:// URI: {url}")
+    bucket, _, key = url[len("s3://"):].partition("/")
+    if not bucket or not key:
+        raise ValueError(f"s3:// URI needs a bucket and key: {url}")
+    return key
+
+
+def presign_job_objects(
+    coordinator_url: str,
+    api_key: str,
+    job_id: str,
+    objects: list[dict],
+    claim_token: str | None = None,
+    http_client: httpx.Client | None = None,
+) -> dict[str, str]:
+    """Ask the claim-bound coordinator endpoint for per-object presigned URLs.
+
+    Workers never see the service credential and never hold long-lived S3
+    keys (#124 P2 ruling). The returned map is keyed by object key.
+    """
+    client = http_client or httpx.Client(timeout=30)
+    response = client.post(
+        f"{coordinator_url.rstrip('/')}/jobs/{job_id}/presign",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"objects": objects, "claim_token": claim_token},
+    )
+    response.raise_for_status()
+    return {item["key"]: item["url"] for item in response.json()["urls"]}
+
+
+def get_presigned(url: str, http_client: httpx.Client | None = None) -> bytes:
+    client = http_client or httpx.Client(timeout=60)
+    response = client.get(url)
+    response.raise_for_status()
+    return response.content
+
+
+def put_presigned(url: str, data: bytes, http_client: httpx.Client | None = None) -> None:
+    client = http_client or httpx.Client(timeout=60)
+    response = client.put(url, content=data)
+    response.raise_for_status()
+
+
+def download_bytes(
+    url: str,
+    http_client: httpx.Client | None = None,
+    presigned: dict[str, str] | None = None,
+) -> bytes:
+    """Download a file from file://, an absolute path, http(s)://, or S3.
+
+    s3:// URIs need a coordinator-issued presigned URL passed in `presigned`
+    (keyed by the s3:// URI); workers never hold static S3 credentials.
+    """
+    if url.startswith("s3://"):
+        if not presigned or url not in presigned:
+            raise ValueError(f"s3:// URL {url} requires a coordinator presigned URL")
+        return get_presigned(presigned[url], http_client)
     if url.startswith("file://"):
         return _local_path(url).read_bytes()
-    if url.startswith("s3://"):
-        raise ValueError(
-            f"s3:// storage is not supported in this deployment; use file:// or an absolute path (got {url})"
-        )
     if url.startswith("http://") or url.startswith("https://"):
         client = http_client or httpx.Client(timeout=30)
         response = client.get(url)

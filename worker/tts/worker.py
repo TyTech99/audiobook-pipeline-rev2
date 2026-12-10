@@ -14,7 +14,14 @@ import redis
 
 from worker.common.llm_client import llm_env, llm_settings_from_mapping
 from worker.common.settings import flatten_worker_settings
-from worker.common.storage import download_dir, upload_dir
+from worker.common.storage import (
+    _s3_key,
+    download_dir,
+    get_presigned,
+    presign_job_objects,
+    put_presigned,
+    upload_dir,
+)
 
 logger = logging.getLogger("worker.tts")
 
@@ -183,6 +190,52 @@ class TTSWorker:
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
 
+    def _presign(self, job: dict, objects: list[dict]) -> dict[str, str]:
+        """Runtime-only per-object URLs from the claim-bound coordinator endpoint."""
+        return presign_job_objects(
+            self.coordinator_url,
+            self.api_key,
+            str(job["job_id"]),
+            objects,
+            job.get("_claim_token"),
+            self.http,
+        )
+
+    def _download_s3_package(self, job: dict, package_url: str, dest_dir: str | os.PathLike) -> None:
+        """Fetch a prep bundle from S3 with presigned GETs, no worker keys."""
+        import pathlib
+
+        bucket, _, prefix = package_url[len("s3://"):].partition("/")
+        base = f"s3://{bucket}/{prefix.rstrip('/')}/"
+        manifest_uri = base + "manifest.json"
+        urls = self._presign(job, [{"key": _s3_key(manifest_uri), "method": "get"}])
+        manifest = json.loads(get_presigned(urls[_s3_key(manifest_uri)], self.http))
+        names = sorted(set(manifest.get("checksums") or {}) | {"manifest.json"})
+        uris = [base + name for name in names]
+        urls = self._presign(job, [{"key": _s3_key(uri), "method": "get"} for uri in uris])
+        for uri in uris:
+            name = uri[len(base):]
+            target = pathlib.Path(dest_dir) / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(get_presigned(urls[_s3_key(uri)], self.http))
+
+    def _upload_s3_output(self, job: dict, bucket: str, output_dir: str | os.PathLike) -> str:
+        """Publish rendered audio with presigned PUTs; report its s3:// prefix."""
+        import pathlib
+
+        root = pathlib.Path(output_dir)
+        files = [
+            (path.relative_to(root).as_posix(), path.read_bytes())
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        ]
+        prefix = f"audio/{job['job_id']}"
+        uris = [f"s3://{bucket}/{prefix}/{name}" for name, _ in files]
+        urls = self._presign(job, [{"key": _s3_key(uri), "method": "put"} for uri in uris])
+        for (_, data), uri in zip(files, uris):
+            put_presigned(urls[_s3_key(uri)], data, self.http)
+        return f"s3://{bucket}/{prefix}/"
+
     def check_cancelled(self, job_id: str) -> None:
         """Check if a job has been cancelled. Raises JobCancelled if so."""
         if self.redis.exists(f"job:cancel:{job_id}"):
@@ -344,7 +397,10 @@ class TTSWorker:
             if not package_url:
                 raise RuntimeError("convert job missing package_url and input_url")
             self.check_cancelled(job_id)
-            download_dir(package_url, input_dir)
+            if package_url.startswith("s3://"):
+                self._download_s3_package(job, package_url, input_dir)
+            else:
+                download_dir(package_url, input_dir)
             self.check_cancelled(job_id)
 
             env = {
@@ -381,8 +437,16 @@ class TTSWorker:
                 raise RuntimeError(f"Recipe container exited {code}")
 
             root = storage_root
-            output_prefix = self.settings.get("output_prefix") or f"file://{root}/audio/{job_id}/"
-            output_url = upload_dir(output_dir, output_prefix)
+            bucket = (
+                package_url[len("s3://"):].partition("/")[0]
+                if package_url.startswith("s3://")
+                else self.settings.get("s3_bucket", "")
+            )
+            if package_url.startswith("s3://"):
+                output_url = self._upload_s3_output(job, bucket, output_dir)
+            else:
+                output_prefix = self.settings.get("output_prefix") or f"file://{root}/audio/{job_id}/"
+                output_url = upload_dir(output_dir, output_prefix)
             self.check_cancelled(job_id)
         finally:
             # Job staging cleanup; a crash leaves inert data under

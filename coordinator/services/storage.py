@@ -177,3 +177,35 @@ def save_upload(upload_id, filename, source, max_bytes: int, allowed_formats) ->
             path.unlink()
         raise
     return str(path), written
+
+
+def _s3_uri(uri: str) -> tuple[str, str]:
+    """Split an s3://bucket/key URI into (bucket, key)."""
+    if not uri.startswith("s3://"):
+        raise ApiError(400, "invalid_request", f"not an s3:// URI: {uri}")
+    bucket, _, key = uri[len("s3://"):].partition("/")
+    if not bucket or not key:
+        raise ApiError(400, "invalid_request", f"s3:// URI needs a bucket and key: {uri}")
+    return bucket, key
+
+
+def list_objects(settings: Settings, prefix: str) -> list[dict]:
+    """#124 P4: list objects under an s3:// prefix, coordinator-side only.
+
+    Workers never list a bucket: the coordinator holds the service credential
+    and returns object metadata so the API can enumerate job artifacts.
+    """
+    if not settings.s3_endpoint or not settings.s3_bucket:
+        raise ApiError(503, "storage_disabled", "S3 is not configured")
+    bucket, key = _s3_uri(prefix)
+    if bucket != settings.s3_bucket:
+        raise ApiError(403, "forbidden", "prefix is outside the configured bucket")
+    response = _client(settings).list_objects_v2(Bucket=bucket, Prefix=key)
+    return [
+        {
+            "key": item["Key"],
+            "size_bytes": int(item["Size"]),
+            "url": f"s3://{bucket}/{item['Key']}",
+        }
+        for item in response.get("Contents", [])
+    ]

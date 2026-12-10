@@ -1113,7 +1113,7 @@
     "/api/v1/jobs/{job_id}/artifacts": {
       "get": {
         "summary": "List Job Artifacts",
-        "description": "List a job's downloadable artifacts (#57).",
+        "description": "List a job's downloadable artifacts (#57, #124 P4).",
         "operationId": "list_job_artifacts_api_v1_jobs__job_id__artifacts_get",
         "parameters": [
           {
@@ -1152,7 +1152,7 @@
     "/api/v1/jobs/{job_id}/artifacts/{filename}": {
       "get": {
         "summary": "Download Job Artifact",
-        "description": "Download one artifact as an attachment (#57).",
+        "description": "Download one artifact as an attachment (#57, #124 P4).",
         "operationId": "download_job_artifact_api_v1_jobs__job_id__artifacts__filename__get",
         "parameters": [
           {
