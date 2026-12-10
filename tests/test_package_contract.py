@@ -632,3 +632,75 @@ class TestBuildManifest:
         assert "images/cover-small.jpg" not in manifest["artifacts"].values()
         # nested paths are not top-level package files; checksums stay flat over given keys
         assert manifest["checksums"]["images/cover-small.jpg"] == _sha(b"\xff\xd8x")
+
+
+def _add_artifact(files, manifest, logical, filename, content):
+    files = {**files, filename: content}
+    manifest = json.loads(json.dumps(manifest))
+    manifest["artifacts"][logical] = filename
+    manifest["checksums"][filename] = _sha(content)
+    return files, manifest
+
+
+def _check(files, manifest):
+    return validate_package_files({**files, "manifest.json": json.dumps(manifest)})
+
+
+class TestQualityProfileArtifactClasses:
+    def test_high_profile_defines_all_three_classes(self):
+        profile = QUALITY_PROFILES["high"]
+        assert set(profile["required"]) == {
+            "epub", "script", "page_ledger", "cover", "metadata", "llm_analysis",
+        }
+        assert set(profile["conditional"]) == {"abbyy_quality", "ocr_quality", "cleanup_log"}
+        assert set(profile["optional"]) == {"fidelity_report", "pronunciations"}
+
+    def test_undeclared_conditions_do_not_require_conditional_artifacts(self):
+        files = make_package_files()
+        manifest = make_manifest(files, validation={"validated_at": "2026-12-06T00:00:00Z"})
+        assert _check(files, manifest) == []
+        # An explicit False is also not a trigger (backward compatibility).
+        manifest = make_manifest(files, validation={"abbyy_used": False, "ocr_used": False})
+        assert _check(files, manifest) == []
+
+    @pytest.mark.parametrize(
+        ("flag", "logical", "filename"),
+        [
+            ("abbyy_used", "abbyy_quality", "abbyy-quality.json"),
+            ("ocr_used", "ocr_quality", "ocr-quality.json"),
+            ("cleanup_performed", "cleanup_log", "cleanup-log.json"),
+        ],
+    )
+    def test_declared_condition_requires_its_artifact(self, flag, logical, filename):
+        files = make_package_files()
+        manifest = make_manifest(files, validation={flag: True})
+        violations = _check(files, manifest)
+        assert "package_incomplete" in _codes(violations)
+        assert any(logical in v.message for v in violations)
+
+        files, manifest = _add_artifact(files, manifest, logical, filename, "{}")
+        assert _check(files, manifest) == []
+
+    def test_optional_artifacts_are_never_required(self):
+        files = make_package_files()
+        manifest = make_manifest(files)
+        assert _check(files, manifest) == []
+
+    def test_optional_artifact_is_integrity_checked_when_present(self):
+        files = make_package_files()
+        manifest = make_manifest(files)
+        files, manifest = _add_artifact(
+            files, manifest, "fidelity_report", "fidelity-report.json", "{}"
+        )
+        assert _check(files, manifest) == []
+        manifest["checksums"]["fidelity-report.json"] = "bad-checksum"
+        assert "package_corrupt" in _codes(_check(files, manifest))
+
+    def test_optional_pronunciations_are_semantically_checked_when_present(self):
+        files = make_package_files()
+        manifest = make_manifest(files)
+        files, manifest = _add_artifact(
+            files, manifest, "pronunciations", "pronunciations.json",
+            json.dumps(make_pronunciations(("no-such-segment",))),
+        )
+        assert "package_invalid" in _codes(_check(files, manifest))
