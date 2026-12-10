@@ -569,6 +569,34 @@ def test_llm_required_without_endpoint_raises():
         assert "base_url" in str(exc)
 
 
+def test_prep_worker_llm_timeout_not_inherited_from_coordinator_client():
+    """#126 D8: the analyzer's LLM client must honor the configured LLM
+    timeout (default 120s) instead of inheriting the 30s coordinator-API
+    client, which cut Fable off at exactly 30s mid-generation."""
+    import httpx
+
+    from worker.prep.worker import PrepWorker
+
+    settings = {
+        "node_id": "n",
+        "coordinator_url": "http://c/api/v1",
+        "api_key": "k",
+        "redis_host": "localhost",
+        "redis_port": 6379,
+        "llm": {"base_url": "http://llm/v1", "model": "m", "timeout_seconds": 120},
+    }
+    worker = PrepWorker(settings)
+    llm_http = getattr(worker.analyzer, "client").http
+    assert worker.http.timeout == httpx.Timeout(30)
+    assert llm_http is not worker.http
+    assert llm_http.timeout == httpx.Timeout(120)
+
+    # A flat llm_timeout_seconds setting is honored the same way.
+    worker_flat = PrepWorker(dict(settings, llm_timeout_seconds=240))
+    assert getattr(worker_flat.analyzer, "client").http.timeout == httpx.Timeout(240)
+    assert worker_flat.http.timeout == httpx.Timeout(30)
+
+
 def test_llm_client_chat_text_plain_completion():
     # Issue #48: the OCR cleanup path needs a plain-text completion.
     # chat_json forces response_format json_object; chat_text must not,

@@ -56,7 +56,13 @@ class PrepWorker:
         self.node_id = settings["node_id"]
         self.coordinator_url = settings["coordinator_url"].rstrip("/")
         self.api_key = settings["api_key"]
-        self.analyzer = analyzer if analyzer is not None else analyzer_from_settings(settings, http=self.http)
+        # The LLM analyzer gets its OWN httpx client so analysis and OCR-cleanup
+        # calls honor the configured LLM timeout (settings.llm.timeout_seconds,
+        # default 120s), not the 30s coordinator-API timeout self.http carries.
+        # Sharing self.http here cut Fable off at exactly 30s mid-generation
+        # (#126 D8 UAT smoke); LLMClient builds a client honoring the setting
+        # when no client is passed.
+        self.analyzer = analyzer if analyzer is not None else analyzer_from_settings(settings)
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
         self._heartbeat_interval = int(settings.get("heartbeat_interval_seconds", 30))
