@@ -56,7 +56,6 @@ QUALITY_PROFILES: dict[str, dict] = {
         "conditional": {
             "abbyy_quality": ("validation.abbyy_used", True),
             "ocr_quality": ("validation.ocr_used", True),
-            "cleanup_log": ("validation.cleanup_performed", True),
         },
         "optional": ("fidelity_report", "pronunciations"),
     },

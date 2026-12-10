@@ -1878,3 +1878,230 @@ def test_fetch_abbyy_xml_verifies_manifest(tmp_path):
         abbyy_xml.fetch_abbyy_xml(
             "item", cache, http=_BadClient("a" * 40), pdf_sha1="a" * 40  # type: ignore[arg]
         )
+
+
+def _make_image_only_pdf() -> bytes:
+    """One-page PDF with no text layer (forces the OCR path when enabled)."""
+    import fitz
+
+    doc = fitz.open()
+    page = doc.new_page()
+    # A solid rectangle is enough for an image page; no insert_textbox.
+    page.draw_rect(fitz.Rect(40, 40, 200, 200), color=(0, 0, 0), fill=(0.2, 0.2, 0.2))
+    buf = io.BytesIO()
+    doc.save(buf)
+    doc.close()
+    return buf.getvalue()
+
+
+def _stub_prep_worker(tmp_path, out, http=None):
+    """Minimal PrepWorker with stub analyzer/redis/http for process_job tests."""
+    from worker.prep.worker import PrepWorker
+
+    class StubAnalyzer:
+        def analyze(self, **kwargs):
+            return {
+                "subject_summary": "summary",
+                "author_tone": "tone",
+                "narration_style_recommendations": [
+                    {"style": "neutral", "reason": "r1", "confidence": "high"},
+                    {"style": "noir-mystery", "reason": "r2", "confidence": "medium"},
+                    {"style": "literary-fiction", "reason": "r3", "confidence": "low"},
+                ],
+                "suggested_voice_recipes": [],
+            }
+
+        def analyze_chapters(self, **kwargs):
+            return []
+
+    class FakeRedis:
+        def blmove(self, src, dst, timeout=30, src_end=None, dst_end=None):
+            return None
+
+        def hset(self, name, key, value):
+            return 1
+
+        def hdel(self, name, key):
+            return 1
+
+        def lrem(self, name, count, value):
+            return 0
+
+        def exists(self, name):
+            return 0
+
+        def delete(self, name):
+            return 1
+
+    class FakeHttp:
+        def post(self, url, headers=None, json=None, timeout=None):
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+        def delete(self, url, headers=None):
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+        def get(self, url, headers=None, timeout=None, stream=None):
+            return type(
+                "R",
+                (),
+                {
+                    "status_code": 200,
+                    "content": b"",
+                    "raise_for_status": lambda self=None: None,
+                    "json": lambda self=None: {"status": "submitted"},
+                },
+            )()
+
+    return PrepWorker(
+        {
+            "node_id": "n",
+            "coordinator_url": "http://c/api/v1",
+            "api_key": "k",
+            "redis_host": "localhost",
+            "redis_port": 6379,
+            "output_prefix": str(out) + "/",
+        },
+        http=http or FakeHttp(),
+        redis_client=FakeRedis(),
+        analyzer=StubAnalyzer(),
+    )
+
+
+def test_parse_pdf_returns_ocr_count_zero_for_born_digital():
+    """Born-digital PDFs never OCR; ocr_count stays 0 (#126)."""
+    doc = parse_pdf(make_test_pdf(), use_ocr=True)
+    assert doc["ocr_count"] == 0
+
+
+def test_parse_pdf_returns_ocr_count_when_ocr_runs(monkeypatch):
+    """Image-only PDF with a stubbed ocr_page increments ocr_count (#126)."""
+    from worker.prep import ocr as ocr_mod
+    from worker.prep import ocr_cleanup
+
+    def fake_ocr_page(page, dpi=300, language="eng"):
+        return {
+            "text": "Chapter 1\n\nThis is OCR text for the scanned page.",
+            "confidence": 90.0,
+            "words": [{"text": "Chapter", "conf": 90}],
+            "low_conf_words": 0,
+        }
+
+    monkeypatch.setattr(ocr_mod, "ocr_page", fake_ocr_page)
+    # Keep the quality gate from depending on the host dictionary.
+    monkeypatch.setattr(
+        ocr_cleanup,
+        "judge_ocr_quality",
+        lambda result, settings: {
+            "passed": True,
+            "confidence": 90.0,
+            "dict_share": 1.0,
+            "reasons": [],
+        },
+    )
+    doc = parse_pdf(_make_image_only_pdf(), use_ocr=True)
+    assert doc["ocr_count"] == 1
+    assert doc["pages"][0]["ocr_quality"] is not None
+
+
+def test_prep_manifest_ocr_used_false_for_born_digital(tmp_path):
+    """Born-digital PDF leaves validation.ocr_used False by design (#126)."""
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_test_pdf())
+    worker = _stub_prep_worker(tmp_path, out)
+    package = worker.process_job(
+        {
+            "job_id": "j-born",
+            "input_format": "pdf",
+            "input_url": f"file://{pdf_path}",
+            "metadata": {"title": "T", "author": "A"},
+        }
+    )
+    assert package["manifest"]["validation"]["ocr_used"] is False
+    assert package["manifest"]["validation"]["abbyy_used"] is False
+
+
+def test_prep_manifest_ocr_used_true_when_ocr_runs(tmp_path, monkeypatch):
+    """Image-only PDF with stubbed ocr_page sets validation.ocr_used True (#126)."""
+    from worker.prep import ocr as ocr_mod
+    from worker.prep import ocr_cleanup
+
+    def fake_ocr_page(page, dpi=300, language="eng"):
+        return {
+            "text": "Chapter 1\n\nScanned body text long enough for the ledger.",
+            "confidence": 92.0,
+            "words": [{"text": "Chapter", "conf": 92}],
+            "low_conf_words": 0,
+        }
+
+    monkeypatch.setattr(ocr_mod, "ocr_page", fake_ocr_page)
+    monkeypatch.setattr(
+        ocr_cleanup,
+        "judge_ocr_quality",
+        lambda result, settings: {
+            "passed": True,
+            "confidence": 92.0,
+            "dict_share": 1.0,
+            "reasons": [],
+        },
+    )
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf_path = tmp_path / "scan.pdf"
+    pdf_path.write_bytes(_make_image_only_pdf())
+    worker = _stub_prep_worker(tmp_path, out)
+    package = worker.process_job(
+        {
+            "job_id": "j-ocr",
+            "input_format": "pdf",
+            "input_url": f"file://{pdf_path}",
+            "metadata": {"title": "Scan", "author": "A"},
+        }
+    )
+    assert package["manifest"]["validation"]["ocr_used"] is True
+    # Conditional class demands ocr-quality.json when the flag is true.
+    assert (out / "ocr-quality.json").exists()
+
+
+def test_prep_manifest_abbyy_used_true_on_successful_fetch(tmp_path, monkeypatch):
+    """Mocked successful ABBYY fetch+parse sets validation.abbyy_used True (#126)."""
+    from worker.prep import abbyy_xml
+
+    def fake_fetch(identifier, dest_path, http=None, pdf_sha1=None):
+        # Minimal ABBYY XML with one page / one word so parse succeeds.
+        xml = (
+            '<?xml version="1.0"?>'
+            "<document>"
+            '<page width="100" height="100">'
+            "<block><text><par><line>"
+            '<formatting><charParams l="1" t="1" r="10" b="10" '
+            'charConfidence="95" wordStart="true">H</charParams>'
+            '<charParams l="10" t="1" r="20" b="10" charConfidence="95">'
+            "i</charParams>"
+            "</formatting></line></par></text></block>"
+            "</page></document>"
+        )
+        open(dest_path, "w").write(xml)
+        return {"name": "item_abbyy.gz"}
+
+    monkeypatch.setattr(abbyy_xml, "fetch_abbyy_xml", fake_fetch)
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_test_pdf())
+    worker = _stub_prep_worker(tmp_path, out)
+    package = worker.process_job(
+        {
+            "job_id": "j-abbyy",
+            "input_format": "pdf",
+            "input_url": f"file://{pdf_path}",
+            "metadata": {
+                "title": "T",
+                "author": "A",
+                "archive_identifier": "test-item",
+            },
+        }
+    )
+    assert package["manifest"]["validation"]["abbyy_used"] is True
+    assert (out / "abbyy-quality.json").exists()

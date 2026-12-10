@@ -87,6 +87,10 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
         if page_num in checkpoints:
             page_data = checkpoints[page_num]
             pages.append(page_data)
+            # A resumed job must still report that OCR ran: the counter is
+            # rebuilt from the checkpointed page records (#126 ocr_used).
+            if page_data.get("ocr_quality"):
+                ocr_count += 1
             logger.debug("Page %d loaded from checkpoint", page_num + 1)
             if progress_callback:
                 progress_callback(page_num + 1 - start_idx, page_count)
@@ -197,6 +201,9 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
         "format": "pdf",
         "pages": pages,
         "total_pages": len(pages),
+        # Pages whose text came from OCR rather than an embedded text layer.
+        # Drives the package contract's validation.ocr_used flag (#126).
+        "ocr_count": ocr_count,
         "metadata": {
             "title": metadata.get("title") or "",
             "author": metadata.get("author") or "",
