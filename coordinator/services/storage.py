@@ -12,6 +12,10 @@ coordinator-side.
 
 from __future__ import annotations
 
+import os
+import re
+from pathlib import Path
+
 import boto3
 
 from coordinator.config import Settings
@@ -115,3 +119,61 @@ def presign_objects(
         urls.append({"key": key, "method": method, "url": url, "expires_in": expires_in})
 
     return {"urls": urls}
+
+
+# --- #106: local upload path construction, in the one storage module --------
+
+_CHUNK_BYTES = 1024 * 1024
+
+
+def storage_root() -> str:
+    return os.environ.get("STORAGE_ROOT", "/var/lib/audiobook")
+
+
+def safe_upload_name(filename: str | None) -> str:
+    name = os.path.basename(filename or "")
+    if not name or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise ApiError(400, "invalid_request", "invalid upload filename")
+    return name
+
+
+def upload_path(upload_id, filename: str) -> Path:
+    """Every upload lands under {STORAGE_ROOT}/uploads/{id}/{safe name}."""
+    return Path(storage_root()) / "uploads" / str(upload_id) / safe_upload_name(filename)
+
+
+def validate_upload_format(filename: str, allowed_formats) -> str:
+    suffix = Path(safe_upload_name(filename)).suffix.lower()
+    allowed = {str(item).lower() for item in allowed_formats}
+    if suffix not in allowed:
+        raise ApiError(400, "invalid_format", f"unsupported upload format: {suffix or 'none'}")
+    return suffix
+
+
+def save_upload(upload_id, filename, source, max_bytes: int, allowed_formats) -> tuple[str, int]:
+    """Stream one upload into its id-scoped directory, enforcing the byte cap.
+
+    Format and filename are rejected before any file is created, and the cap
+    is checked on each chunk as well as on Content-Length by the router, so a
+    chunked request cannot dodge it. A partial file is removed on failure.
+    """
+    safe_name = safe_upload_name(filename)
+    validate_upload_format(safe_name, allowed_formats)
+    path = upload_path(upload_id, safe_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    try:
+        with path.open("wb") as out:
+            while True:
+                chunk = source.read(_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ApiError(413, "upload_too_large", f"upload exceeds {max_bytes} bytes")
+                out.write(chunk)
+    except Exception:
+        if path.exists():
+            path.unlink()
+        raise
+    return str(path), written
