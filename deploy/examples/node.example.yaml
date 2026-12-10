@@ -64,11 +64,13 @@ redis:
 # config/supervisor.yaml + worker-*.yaml on the node; install fails fast when
 # no base_url is declared (in this file or an existing install's YAML). The
 # base_url below is an example, not canonical — declare your own endpoint.
+# The model is OPTIONAL and normally left empty: inference is whatever model
+# the endpoint at base_url has loaded, so the pipeline never pins a model.
 # Edit those YAML files after install to change the endpoint without
 # re-running invite.
 llm:
   base_url: "http://10.0.0.5:8080/v1"
   api_key: ""
-  model: "local-model"
+  model: ""
   timeout_seconds: 120
   slots: 8
