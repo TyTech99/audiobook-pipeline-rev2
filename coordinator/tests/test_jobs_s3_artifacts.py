@@ -4,14 +4,18 @@ from uuid import uuid4
 
 import pytest
 
+from coordinator.auth import Principal
 from coordinator.errors import ApiError
 from coordinator.services import jobs as job_service
 from coordinator.services import storage as storage_service
+
+OPERATOR = Principal(name="operator", key_class="operator")
 
 
 def _row(job_id, kind, url):
     return {
         "job_id": job_id,
+        "owner": "operator",
         "type": kind,
         "status": "prep_complete" if kind == "prep" else "convert_complete",
         "output_url": url if kind == "convert" else "",
@@ -36,7 +40,7 @@ def test_s3_artifacts_listed_from_job_prefix(monkeypatch):
         ]
 
     monkeypatch.setattr(storage_service, "list_objects", fake_list)
-    result = job_service.list_artifacts(None, job_id, object())
+    result = job_service.list_artifacts(None, job_id, OPERATOR, object())
     assert seen["prefix"] == f"s3://test-bucket/packages/{job_id}/"
     assert result["artifacts"] == [
         {
@@ -53,7 +57,7 @@ def test_s3_artifact_outside_job_prefix_is_rejected(monkeypatch):
     row = _row(job_id, "convert", f"s3://test-bucket/audio/{uuid4()}/")
     monkeypatch.setattr(job_service, "_load_job", lambda conn, jid: row)
     with pytest.raises(ApiError) as exc:
-        job_service.list_artifacts(None, job_id, object())
+        job_service.list_artifacts(None, job_id, OPERATOR, object())
     assert exc.value.code == "artifact_path_outside_prefix"
 
 

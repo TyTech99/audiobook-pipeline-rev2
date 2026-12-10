@@ -174,11 +174,13 @@ def cancel_job(
 def list_job_artifacts(
     job_id: UUID,
     request: Request,
-    _: Principal = Depends(require_scope(ARTIFACTS_READ)),
+    principal: Principal = Depends(require_scope(ARTIFACTS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     """List a job's downloadable artifacts (#57, #124 P4)."""
-    return job_service.list_artifacts(conn, job_id, request.app.state.settings)
+    return job_service.list_artifacts(
+        conn, job_id, principal, request.app.state.settings
+    )
 
 
 @router.get("/{job_id}/artifacts/{filename:path}")
@@ -186,14 +188,14 @@ def download_job_artifact(
     job_id: UUID,
     filename: str,
     request: Request,
-    _: Principal = Depends(require_scope(ARTIFACTS_READ)),
+    principal: Principal = Depends(require_scope(ARTIFACTS_READ)),
     conn: Connection = Depends(get_conn),
 ):
     """Download one artifact as an attachment (#57, #124 P4)."""
     from fastapi.responses import FileResponse, RedirectResponse
 
     source, media_type, remote = job_service.get_artifact(
-        conn, job_id, filename, request.app.state.settings
+        conn, job_id, filename, principal, request.app.state.settings
     )
     if remote:
         return RedirectResponse(source, status_code=307)

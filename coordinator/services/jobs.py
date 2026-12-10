@@ -116,13 +116,15 @@ def _artifact_components(filename: str) -> list[str] | None:
     return parts
 
 
-def list_artifacts(conn: Connection, job_id, settings=None) -> dict:
+def list_artifacts(conn: Connection, job_id, principal: Principal, settings=None) -> dict:
     """List downloadable artifacts for a job (#57, #124 P4).
 
     s3:// jobs are listed from their coordinator-scoped prefix; local jobs
-    keep the original directory walk.
+    keep the original directory walk. Agent principals are restricted to
+    their own jobs; operators can list any.
     """
     row = _load_job(conn, job_id)
+    _require_artifact_owner(row, principal)
     s3_prefix = _s3_artifact_prefix(row, job_id)
     if s3_prefix is not None:
         from coordinator.services import storage as storage_service
@@ -162,18 +164,22 @@ def list_artifacts(conn: Connection, job_id, settings=None) -> dict:
     return {"job_id": str(job_id), "status": row["status"], "artifacts": artifacts}
 
 
-def get_artifact(conn: Connection, job_id, filename: str, settings=None) -> tuple[str, str, bool]:
+def get_artifact(
+    conn: Connection, job_id, filename: str, principal: Principal, settings=None
+) -> tuple[str, str, bool]:
     """Resolve an artifact to (source, media_type, is_remote).
 
     Path components are restricted to [A-Za-z0-9._-] — no traversal, no
     absolute paths, no hidden tricks. For s3:// jobs the source is a
     coordinator-issued presigned GET URL and the router redirects to it;
-    local jobs keep the original FileResponse path.
+    local jobs keep the original FileResponse path. Agent principals may
+    only resolve artifacts for jobs they own.
     """
     parts = _artifact_components(filename)
     if parts is None:
         raise ApiError(400, "invalid_request", "invalid artifact filename")
     row = _load_job(conn, job_id)
+    _require_artifact_owner(row, principal)
     s3_prefix = _s3_artifact_prefix(row, job_id)
     if s3_prefix is not None:
         from coordinator.services import storage as storage_service
@@ -214,6 +220,20 @@ def _load_job(conn: Connection, job_id) -> dict:
     if row is None:
         raise ApiError(404, "job_not_found", f"job '{job_id}' not found")
     return row
+
+
+def _require_artifact_owner(row: dict, principal: Principal) -> None:
+    """Artifact reads are owner-scoped for agents; operators may read any job.
+
+    A non-owner gets 404, not 403, so the response does not confirm that the
+    job exists. All agent keys resolve to the "agent" principal, so ownership
+    is keyed on the job's owner column (#106).
+    """
+    if principal.key_class == "operator":
+        return
+    if principal.key_class == "agent" and row["owner"] == principal.name:
+        return
+    raise ApiError(404, "artifacts_not_found", "no artifacts available for this job")
 
 
 def _public(row: dict) -> dict:

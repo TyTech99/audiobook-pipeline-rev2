@@ -283,8 +283,11 @@ def test_list_and_download_artifacts(app, sql, tmp_path):
 def test_artifact_guards(app, sql, tmp_path):
     import pytest as _pytest
 
+    from coordinator.auth import Principal
     from coordinator.errors import ApiError
     from coordinator.services.jobs import get_artifact
+
+    operator = Principal(name="operator", key_class="operator")
 
     pkg = tmp_path / "pkg2"
     pkg.mkdir()
@@ -297,13 +300,13 @@ def test_artifact_guards(app, sql, tmp_path):
     # Traversal and exotic filenames are rejected before any filesystem access.
     with app.app.state.pool.connection() as conn:
         with _pytest.raises(ApiError) as trav:
-            get_artifact(conn, job_id, "../outside")
+            get_artifact(conn, job_id, "../outside", operator)
         assert trav.value.status == 400
         with _pytest.raises(ApiError) as weird:
-            get_artifact(conn, job_id, "we;ird name")
+            get_artifact(conn, job_id, "we;ird name", operator)
         assert weird.value.status == 400
         with _pytest.raises(ApiError) as missing:
-            get_artifact(conn, job_id, "nope.epub")
+            get_artifact(conn, job_id, "nope.epub", operator)
         assert missing.value.status == 404
 
     # Job with no package_url -> artifacts_not_found.
