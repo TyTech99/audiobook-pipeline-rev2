@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -22,6 +24,37 @@ def expand_env(value):
     if isinstance(value, dict):
         return {key: expand_env(item) for key, item in value.items()}
     return value
+
+
+def hours_active(hours: dict | None, server_time: str | None) -> bool:
+    """#107: is the node inside its configured working window right now?
+
+    ``server_time`` is the coordinator's ISO timestamp. It is converted to the
+    node's configured timezone before comparing with the local window, which
+    may cross midnight. A disabled or unparseable window means unrestricted,
+    matching the pre-#107 behavior (the supervisor did not gate on hours).
+    """
+    if not hours or not hours.get("enabled", True):
+        return True
+    start, end, tz = hours.get("start"), hours.get("end"), hours.get("timezone") or "UTC"
+    if not start or not end:
+        return True
+    try:
+        try:
+            zone = ZoneInfo(str(tz))
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        now = datetime.fromisoformat(str(server_time).replace("Z", "+00:00"))
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=zone)
+        local = now.astimezone(zone)
+        start_h, start_m = (int(part) for part in str(start).split(":")[:2])
+        end_h, end_m = (int(part) for part in str(end).split(":")[:2])
+        begin, finish = start_h * 60 + start_m, end_h * 60 + end_m
+        current = local.hour * 60 + local.minute
+        return begin <= current < finish if begin <= finish else current >= begin or current < finish
+    except (TypeError, ValueError):
+        return True
 
 
 @dataclass
@@ -55,6 +88,7 @@ class SupervisorSettings:
     idle_timeout_seconds: int
     log_level: str
     log_file: str
+    mode: str = "production"
 
 
 def load_settings(path: str | Path) -> SupervisorSettings:
@@ -67,6 +101,12 @@ def load_settings(path: str | Path) -> SupervisorSettings:
     images = ((data.get("docker") or {}).get("images") or {})
     hours = data.get("working_hours") or {}
     queues = list(data.get("queues") or [])
+    # #107: node mode is routing policy, declared under `node:`. Older configs
+    # omit it and stay in production mode.
+    mode_cfg = node.get("mode") if isinstance(node, dict) else None
+    mode = str(mode_cfg or "production")
+    if mode not in {"prototype", "production"}:
+        raise ValueError(f"unknown node mode: {mode}")
     if not queues:
         # Older sample files omit queues. Infer from which images are set.
         if images.get("prep"):
@@ -123,4 +163,5 @@ def load_settings(path: str | Path) -> SupervisorSettings:
         idle_timeout_seconds=int((data.get("idle") or {}).get("timeout_minutes", 5) * 60),
         log_level=str((data.get("logging") or {}).get("level") or "INFO"),
         log_file=str((data.get("logging") or {}).get("file") or ""),
+        mode=mode,
     )

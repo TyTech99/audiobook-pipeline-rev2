@@ -55,6 +55,7 @@ class CoordinatorClient:
                 "queues": self.settings.queues,
                 "hardware": hardware,
                 "working_hours": self.settings.working_hours,
+                "mode": self.settings.mode,
             },
         )
         response.raise_for_status()

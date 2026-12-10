@@ -203,12 +203,13 @@ def heartbeat(conn: Connection, node_id: str, settings: Settings, redis_client=N
         if probe:
             command = "start_probe"
             extra = {"probe_id": str(probe["probe_id"]), "worker_type": probe["worker_type"]}
-    if redis_client is not None:
-        from coordinator.services.jobs import queue_depths
+    from coordinator.services.jobs import pinned_pending_counts, queue_depths
 
+    if redis_client is not None:
         extra["queue_depths"] = queue_depths(redis_client)
     else:
         extra["queue_depths"] = {"prep": 0, "convert": 0, "prep_processing": 0, "convert_processing": 0, "failed": 0}
+    extra["pinned_pending"] = pinned_pending_counts(conn, node_id)
     return {
         "status": "ok",
         "server_time": iso(now),
