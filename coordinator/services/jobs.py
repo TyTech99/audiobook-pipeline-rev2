@@ -434,12 +434,16 @@ def claim_job(conn: Connection, job_id, body: dict, node_id: str, settings: Sett
     if existing is not None and existing["lease_expires_at"] > utcnow():
         raise ApiError(409, "claim_held", "job is already claimed", {"lease_expires_at": iso(existing["lease_expires_at"])})
     # #107: routing policy, enforced here rather than by duplicating queues.
-    # A pinned job belongs to exactly one worker; a prototype node never takes
-    # an ordinary job out of the production queues.
+    # A pinned job belongs to exactly one worker and is canary work: only a
+    # prototype-mode node may claim it. A prototype node never takes an
+    # ordinary job out of the production queues.
     target = row["target_worker"]
+    mode = node_row["mode"] or "production"
     if target and str(worker["worker_id"]) != str(target):
         raise ApiError(403, "pin_mismatch", "job is pinned to another worker")
-    if (node_row["mode"] or "production") == "prototype" and not target:
+    if target and mode != "prototype":
+        raise ApiError(403, "pin_requires_prototype", "pinned jobs require a prototype node")
+    if mode == "prototype" and not target:
         raise ApiError(403, "prototype_only", "prototype nodes only claim pinned jobs")
     token = secrets.token_hex(32)
     now = utcnow()

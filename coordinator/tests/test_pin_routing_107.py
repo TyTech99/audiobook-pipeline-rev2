@@ -140,13 +140,33 @@ def test_non_target_worker_gets_403(app):
 
 def test_target_worker_claims_pinned_job(app):
     key = _invite(app, "pin-target-node")
-    _register(app, "pin-target-node", key)
+    _register(app, "pin-target-node", key, mode="prototype")
     worker_id = _register_worker(app, "pin-target-node", key, str(uuid4()))
     job_id = _submit(app, target_worker=worker_id, bypass_constraints=["working_hours"])
     response = _claim(app, key, job_id, worker_id)
     assert response.status_code == 200, response.text
     assert response.json()["job"]["target_worker"] == worker_id
     assert response.json()["job"]["bypass_constraints"] == ["working_hours"]
+
+
+def test_production_node_cannot_claim_pinned_job(app):
+    key = _invite(app, "prod-pin-node")
+    _register(app, "prod-pin-node", key)
+    worker_id = _register_worker(app, "prod-pin-node", key, str(uuid4()))
+    job_id = _submit(app, target_worker=worker_id, bypass_constraints=["working_hours"])
+    response = _claim(app, key, job_id, worker_id)
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "pin_requires_prototype"
+
+
+def test_production_node_claims_unpinned_job(app):
+    key = _invite(app, "prod-normal-node")
+    _register(app, "prod-normal-node", key)
+    worker_id = _register_worker(app, "prod-normal-node", key, str(uuid4()))
+    job_id = _submit(app)
+    response = _claim(app, key, job_id, worker_id)
+    assert response.status_code == 200, response.text
+    assert response.json()["job"]["job_id"] == job_id
 
 
 def test_prototype_node_rejects_unpinned_job(app):
