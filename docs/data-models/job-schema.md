@@ -56,6 +56,11 @@ The coordinator pushes this to the Redis `prep` queue:
 }
 ```
 
+When the coordinator is configured with an S3 endpoint and bucket,
+`output_prefix` is `s3://{bucket}/packages/{job_id}/` instead of the local
+`file://` value (#124, first slice). The tree and job id are unchanged; only
+the scheme and root follow the configured backend.
+
 ### Completion
 
 The prep worker POSTs to `/jobs/{job_id}/complete`:
@@ -117,6 +122,10 @@ The coordinator pushes this to the Redis `convert` queue:
   "created_at": "2026-11-17T10:05:00Z"
 }
 ```
+
+As on the prep queue, an S3-configured coordinator emits
+`output_prefix: s3://{bucket}/audio/{job_id}/` instead of the local `file://`
+value (#124, first slice).
 
 ### Completion
 

@@ -32,6 +32,7 @@ from datetime import timedelta
 from psycopg import Connection
 
 from coordinator.clock import iso, utcnow
+from coordinator.services import storage as storage_service
 from coordinator.services.jobs import (
     CLAIMS_HASH,
     CONVERT_PROCESSING,
@@ -39,7 +40,6 @@ from coordinator.services.jobs import (
     FAILED_QUEUE,
     PREP_PROCESSING,
     PREP_QUEUE,
-    _storage_root,
     clear_claim_artifacts,
 )
 
@@ -101,18 +101,17 @@ def _fail_row(conn: Connection, redis_client, row: dict, retry_count: int, error
     )
 
 
-def _message_from_row(row: dict) -> dict:
+def _message_from_row(row: dict, settings=None) -> dict:
     """Rebuild the pending-queue message from a DB row (mirrors fail_job)."""
     job_id = row["job_id"]
     metadata = row["metadata"] or {}
-    root = _storage_root()
     if row["type"] == "convert":
         return {
             "job_id": str(job_id),
             "type": "convert",
             "input_url": row["input_url"],
             "package_url": row["package_url"] or row["input_url"],
-            "output_prefix": f"file://{root}/audio/{job_id}/",
+            "output_prefix": storage_service.output_prefix(settings, "convert", job_id),
             "voice_recipe": (row["convert"] or {}).get("voice_recipe")
             or metadata.get("voice_recipe")
             or {},
@@ -127,7 +126,7 @@ def _message_from_row(row: dict) -> dict:
         "type": "prep",
         "input_format": row["input_format"],
         "input_url": row["input_url"],
-        "output_prefix": f"file://{root}/packages/{job_id}/",
+        "output_prefix": storage_service.output_prefix(settings, "prep", job_id),
         "metadata": metadata,
         "created_at": iso(row["created_at"]),
     }
@@ -237,7 +236,7 @@ def _redis_scan(redis_client, stale_threshold: float, max_retries: int, stats: d
             )
 
 
-def _claim_scan(conn, redis_client, max_retries: int, stats: dict) -> None:
+def _claim_scan(conn, redis_client, max_retries: int, stats: dict, settings=None) -> None:
     """#125 P3: rotate stale claims — an expired lease means the worker died.
 
     Requeue the job (or dead-letter past max_retries), invalidate the stale
@@ -281,14 +280,14 @@ def _claim_scan(conn, redis_client, max_retries: int, stats: dict) -> None:
         logger.warning("Job %s claim lease expired, rotating claim and requeueing", job_id)
         _resolve(
             conn, redis_client,
-            row=row, message=_message_from_row(row),
+            row=row, message=_message_from_row(row, settings),
             error="claim_lease_expired",
             max_retries=max_retries, stats=stats,
         )
         stats["claims_rotated"] += 1
 
 
-def _db_scan(conn, redis_client, stale_threshold: float, visibility_timeout: int, max_retries: int, stats: dict) -> None:
+def _db_scan(conn, redis_client, stale_threshold: float, visibility_timeout: int, max_retries: int, stats: dict, settings=None) -> None:
     """Recover in-flight DB rows that Redis knows nothing about (#34)."""
     cutoff = utcnow() - timedelta(seconds=visibility_timeout)
     rows = conn.execute(
@@ -331,14 +330,14 @@ def _db_scan(conn, redis_client, stale_threshold: float, visibility_timeout: int
         )
         _resolve(
             conn, redis_client,
-            row=row, message=_message_from_row(row),
+            row=row, message=_message_from_row(row, settings),
             error="recovered_after_orphan_scan",
             max_retries=max_retries, stats=stats,
         )
         stats["db_orphans_recovered"] += 1
 
 
-def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool=None) -> dict:
+def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool=None, settings=None) -> dict:
     """Reclaim stale jobs.
 
     Args:
@@ -350,6 +349,10 @@ def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool
             and keeps row status/retry_count in sync when requeueing from
             the Redis scan. Without it, the original Redis-only behavior
             is preserved.
+        settings: Optional coordinator Settings. Rebuilt prep/convert
+            messages take their `output_prefix` from
+            `storage.output_prefix()` for this configuration, the same
+            builder the submit and retry paths use (#124).
 
     Returns:
         dict with counts: requeued, dead_lettered, purged, db_orphans_recovered
@@ -364,8 +367,11 @@ def run_reaper(redis_client, visibility_timeout: int, max_retries: int = 3, pool
 
     with pool.connection() as conn:
         _redis_scan(redis_client, stale_threshold, max_retries, stats, conn=conn)
-        _claim_scan(conn, redis_client, max_retries, stats)
-        _db_scan(conn, redis_client, stale_threshold, visibility_timeout, max_retries, stats)
+        _claim_scan(conn, redis_client, max_retries, stats, settings=settings)
+        _db_scan(
+            conn, redis_client, stale_threshold, visibility_timeout, max_retries, stats,
+            settings=settings,
+        )
         conn.commit()
 
     return stats

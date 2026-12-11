@@ -17,12 +17,14 @@ from coordinator.auth import Principal
 from coordinator.clock import iso, utcnow
 from coordinator.config import Settings
 from coordinator.errors import ApiError
+from coordinator.services import storage as storage_service
 from coordinator.services.nodes import _load as _load_node
 from coordinator.services.rules import WORKER_FOR_QUEUE, hash_key, keys_equal
 
 
 def _storage_root() -> str:
-    return os.environ.get("STORAGE_ROOT", "/var/lib/audiobook")
+    """Local storage root; the env lookup lives in the storage module."""
+    return storage_service.storage_root()
 
 
 _ARTIFACT_MEDIA_TYPES = {
@@ -353,14 +355,12 @@ def submit_job(
         ),
     )
     queue = PREP_QUEUE if job_type == "prep" else CONVERT_QUEUE
-    root = _storage_root()
-    subdir = "packages" if job_type == "prep" else "audio"
     message = {
         "job_id": str(job_id),
         "type": job_type,
         "input_format": input_format,
         "input_url": input_url,
-        "output_prefix": f"file://{root}/{subdir}/{job_id}/",
+        "output_prefix": storage_service.output_prefix(settings, job_type, job_id),
         "metadata": metadata,
         "created_at": iso(now),
     }
@@ -658,14 +658,13 @@ def fail_job(
             redis_client.rpush(FAILED_QUEUE, json.dumps({"job_id": str(job_id), "error": error, "retry_count": retry_count}))
         else:
             new_status = "submitted"
-            root = _storage_root()
             package_url = row["package_url"] or row["input_url"]
             message = {
                 "job_id": str(job_id),
                 "type": "convert",
                 "input_url": row["input_url"],
                 "package_url": package_url,
-                "output_prefix": f"file://{root}/audio/{job_id}/",
+                "output_prefix": storage_service.output_prefix(settings, "convert", job_id),
                 "voice_recipe": (row["convert"] or {}).get("voice_recipe") or metadata.get("voice_recipe") or {},
                 "performance_style": (row["convert"] or {}).get("performance_style")
                 or metadata.get("performance_style")
@@ -681,13 +680,12 @@ def fail_job(
             redis_client.rpush(FAILED_QUEUE, json.dumps({"job_id": str(job_id), "error": error, "retry_count": retry_count}))
         else:
             new_status = "submitted"
-            root = _storage_root()
             message = {
                 "job_id": str(job_id),
                 "type": "prep",
                 "input_format": row["input_format"],
                 "input_url": row["input_url"],
-                "output_prefix": f"file://{root}/packages/{job_id}/",
+                "output_prefix": storage_service.output_prefix(settings, "prep", job_id),
                 "metadata": metadata,
                 "created_at": iso(row["created_at"]),
             }
