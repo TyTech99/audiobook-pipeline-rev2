@@ -89,6 +89,16 @@ class SupervisorSettings:
     log_level: str
     log_file: str
     mode: str = "production"
+    # #192: a coordinator restart must not take the node down.
+    # startup_retry_seconds bounds how long registration keeps retrying;
+    # offline_threshold_seconds is how long heartbeats may keep failing before
+    # the supervisor gives up and lets systemd restart it. It mirrors the
+    # coordinator's heartbeat_timeout_seconds (120), the point at which the
+    # coordinator has already marked the node offline.
+    startup_retry_seconds: int = 180
+    retry_initial_seconds: int = 2
+    retry_max_seconds: int = 30
+    offline_threshold_seconds: int = 120
 
 
 def load_settings(path: str | Path) -> SupervisorSettings:
@@ -126,6 +136,13 @@ def load_settings(path: str | Path) -> SupervisorSettings:
         llm_slots = int(llm.get("slots") or 0)
     except (TypeError, ValueError):
         llm_slots = 0
+    resilience = data.get("resilience") or {}
+
+    def _retry_int(key: str, default: int) -> int:
+        try:
+            return max(1, int(resilience.get(key) or default))
+        except (TypeError, ValueError):
+            return default
     return SupervisorSettings(
         node_id=str(node.get("id") or ""),
         display_name=str(node.get("name") or ""),
@@ -164,4 +181,8 @@ def load_settings(path: str | Path) -> SupervisorSettings:
         log_level=str((data.get("logging") or {}).get("level") or "INFO"),
         log_file=str((data.get("logging") or {}).get("file") or ""),
         mode=mode,
+        startup_retry_seconds=_retry_int("startup_retry_seconds", 180),
+        retry_initial_seconds=_retry_int("retry_initial_seconds", 2),
+        retry_max_seconds=_retry_int("retry_max_seconds", 30),
+        offline_threshold_seconds=_retry_int("offline_threshold_seconds", 120),
     )

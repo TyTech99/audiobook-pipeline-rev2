@@ -9,7 +9,7 @@ import time
 from supervisor.config import load_settings
 from supervisor.coordinator_client import CoordinatorClient
 from supervisor.docker_manager import DockerManager, DockerProbeRunner
-from supervisor.loop import run_loop
+from supervisor.loop import CoordinatorUnreachable, run_loop
 
 
 def setup_logging(settings) -> None:
@@ -65,6 +65,15 @@ def main() -> None:
             sleep=lambda: time.sleep(settings.heartbeat_interval_seconds),
             stop=lambda: stop["flag"],
         )
+    except CoordinatorUnreachable as exc:
+        # #192: the loop already retried within its bounded windows. Exit
+        # non-zero so the systemd unit's Restart=always brings the supervisor
+        # back instead of leaving the host failed.
+        logger.error("Giving up for this run: %s (systemd will restart)", exc)
+        raise
+    except Exception:
+        logger.exception("Supervisor crashed (systemd will restart)")
+        raise
     finally:
         logger.info("Supervisor shutting down")
         client.close()

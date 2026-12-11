@@ -29,6 +29,12 @@ Key config values:
 - `docker.images.*`: image tags for prep, tts, recipe, and probe containers
 - `working_hours.*`: when the node is allowed to run jobs
 - `idle.timeout_minutes`: how long a worker container stays up after its last job
+- `resilience.*` (#192): `startup_retry_seconds` bounds startup registration
+  retries (default 180s, exponential backoff from 2s to 30s); a failed
+  heartbeat is logged and retried on the next tick; `offline_threshold_seconds`
+  (default 120s, matching the coordinator's `heartbeat_timeout_seconds`) is how
+  long the coordinator may stay unreachable before the supervisor exits for
+  systemd's `Restart=always` to restart it.
 
 ## File layout
 

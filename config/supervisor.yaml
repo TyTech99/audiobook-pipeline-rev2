@@ -52,6 +52,20 @@ idle:
 heartbeat:
   interval_seconds: 30
 
+# #192: a coordinator restart (or a deploy blip) must not take the node down.
+# Startup registration retries with exponential backoff: 2s, 4s, 8s … capped
+# at retry_max_seconds, until startup_retry_seconds has elapsed. A failed
+# heartbeat is logged and retried on the next tick; the supervisor only exits
+# once heartbeats have failed for longer than offline_threshold_seconds, and
+# the systemd unit's Restart=always brings it back. Keep the threshold at or
+# above the coordinator's heartbeat_timeout_seconds (120) so a node the
+# coordinator still considers live is never abandoned early.
+resilience:
+  startup_retry_seconds: 180
+  retry_initial_seconds: 2
+  retry_max_seconds: 30
+  offline_threshold_seconds: 120
+
 logging:
   level: "INFO"
   format: "json"

@@ -539,6 +539,10 @@ def test_generated_node_unit_is_enableable_and_boot_ordered():
     assert "WantedBy=multi-user.target" in unit
     assert "After=docker.service network-online.target" in unit
     assert "Requires=docker.service" in unit
+    # #192: an unexpected exit must not leave the unit failed until a human
+    # notices. systemd is the last-resort restart after the in-process retries.
+    assert "Restart=always" in unit
+    assert "RestartSec=10" in unit
     # The ExecStartPre chain is the cold-boot rebuild path (#146); the new
     # sections must not have disturbed it.
     for step in (
