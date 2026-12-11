@@ -32,7 +32,7 @@ def _response(status: int = 200, body: dict | None = None):
 class StubRunner(RecipeRunner):
     """Never invoked in claim-flow tests; present for the TTSWorker seam."""
 
-    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
+    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None, checkpoint_dir=None):
         raise AssertionError("runner is not used in claim-flow tests")
 
 
@@ -230,7 +230,7 @@ class SlowRunner(RecipeRunner):
     def __init__(self, duration: float):
         self.duration = duration
 
-    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
+    def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None, checkpoint_dir=None):
         time.sleep(self.duration)
         return 0
 

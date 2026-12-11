@@ -116,3 +116,35 @@ def upload_dir(src_dir: str | pathlib.Path, output_prefix: str) -> str:
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dest, dirs_exist_ok=True)
     return str(dest) + "/"
+
+
+def checkpoint_location(
+    output_prefix: str, storage_root: str | pathlib.Path
+) -> tuple[pathlib.Path, str | None]:
+    """Where this job's resume checkpoints live (#196).
+
+    Checkpoints live under the job's own storage prefix — never in the
+    worker's staging tree, which is deleted on every exit, and never in the
+    recipe output dir, which ships as payload. A job-level retry reuses the
+    job_id, so the next attempt finds them and the recipe skips completed
+    chapters.
+
+    Returns (local directory the recipe container mounts, s3:// object prefix
+    or None for the local-file backend):
+
+    - ``file:///var/lib/audiobook/audio/{job}/`` ->
+      ``(/var/lib/audiobook/audio/{job}/checkpoint, None)``
+    - ``s3://bucket/audio/{job}/`` ->
+      ``(<storage_root>/audio/{job}/checkpoint, s3://bucket/audio/{job}/checkpoint/)``
+    """
+    prefix = str(output_prefix or "").strip()
+    if prefix.startswith("s3://"):
+        bucket, _, key = prefix[len("s3://"):].partition("/")
+        if not bucket or not key.strip("/"):
+            raise ValueError(f"s3:// prefix needs a bucket and key: {output_prefix}")
+        base = key.rstrip("/") + "/checkpoint"
+        return pathlib.Path(storage_root) / base, f"s3://{bucket}/{base}/"
+    if not prefix:
+        raise ValueError("checkpoint_location needs the job's output prefix")
+    return _local_path(prefix) / "checkpoint", None
+

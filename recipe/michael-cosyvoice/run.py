@@ -1373,7 +1373,12 @@ def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUTPUT_DIR / "m4b").mkdir(parents=True, exist_ok=True)
     (OUTPUT_DIR / "mp3").mkdir(parents=True, exist_ok=True)
-    checkpoint_dir = OUTPUT_DIR / "checkpoint"
+    # Chapter checkpoints (#196): the worker mounts a persistent directory
+    # under the job's storage prefix at CHECKPOINT_DIR — outside the staging
+    # tree it deletes between attempts — so a job-level retry resumes
+    # completed chapters. A bare run without the env var keeps the legacy
+    # in-output location.
+    checkpoint_dir = pathlib.Path(os.environ.get("CHECKPOINT_DIR") or (OUTPUT_DIR / "checkpoint"))
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     # Load inputs

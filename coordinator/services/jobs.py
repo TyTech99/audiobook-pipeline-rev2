@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ from coordinator.errors import ApiError
 from coordinator.services import storage as storage_service
 from coordinator.services.nodes import _load as _load_node
 from coordinator.services.rules import WORKER_FOR_QUEUE, hash_key, keys_equal
+
+logger = logging.getLogger(__name__)
 
 
 def _storage_root() -> str:
@@ -560,7 +563,37 @@ def _require_claim(conn: Connection, job_id, body: dict, principal: Principal) -
     return claim
 
 
-def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> dict:
+def _prune_checkpoints(settings: Settings | None, job_type: str, job_id) -> None:
+    """#196: a completed job's chapter checkpoints are resume state, never
+    payload.
+
+    Best effort by design: the completion is already recorded in Postgres by
+    the time this runs, and a cleanup failure must not fail the completion or
+    the job. Only convert jobs write s3:// checkpoints (under audio/{job_id}/
+    checkpoint/); prep's OCR page checkpoints stay in the job's local prefix
+    dir and the prep worker prunes them itself.
+    """
+    if settings is None or job_type != "convert":
+        return
+    if not storage_service.s3_configured(settings):
+        return
+    prefix = f"s3://{settings.s3_bucket}/audio/{job_id}/checkpoint/"
+    try:
+        removed = storage_service.delete_prefix(settings, prefix)
+    except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+        logger.warning("Checkpoint prune failed for %s (%s): %s", job_id, prefix, exc)
+        return
+    if removed:
+        logger.info("Pruned %d checkpoint object(s) for %s", removed, job_id)
+
+
+def complete_job(
+    conn: Connection,
+    job_id,
+    body: dict,
+    principal: Principal,
+    settings: Settings | None = None,
+) -> dict:
     claim = _require_claim(conn, job_id, body, principal)
     worker_id = str(claim["worker_id"]) if claim is not None else "operator"
     row = _load_job(conn, job_id)
@@ -585,6 +618,9 @@ def complete_job(conn: Connection, job_id, body: dict, principal: Principal) -> 
             "UPDATE jobs SET status = %s, output_url = %s, convert = %s, updated_at = %s WHERE job_id = %s",
             (new_status, output_url, Json(phase_data), now, job_id),
         )
+        # #196: the job succeeded, so its chapter checkpoints are spent. The
+        # local copy is pruned by the worker; the s3:// copy is pruned here.
+        _prune_checkpoints(settings, "convert", job_id)
     elif row["status"] in ("submitted", "in_progress"):
         new_status = "prep_complete"
         phase_data = row["prep"] or {}

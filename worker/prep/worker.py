@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -301,6 +302,7 @@ class PrepWorker:
         joined_repair_records: list[dict] = []
         engine_flagged_sites: list[dict] = []
         abbyy_summaries: list[dict] = []
+        checkpoint_dir: str | None = None
         # Package-contract declaration flags (#126): what the prep actually did.
         # Both stay False for born-digital sources — that is the honest record,
         # not a gap.
@@ -316,11 +318,23 @@ class PrepWorker:
             from worker.prep.ocr_cleanup import OcrQualitySettings
 
             ocr_settings = OcrQualitySettings.from_config(self.settings)
-            # Checkpoint dir for resumable OCR (under output prefix)
+            # Checkpoint dir for resumable OCR (#196): resume state lives
+            # beside the package under the job's own prefix — never inside
+            # the package payload — and is removed once the package is
+            # published. An s3:// output prefix is not a filesystem path, so
+            # the checkpoints stay in the job's local prefix dir on this node.
             output_prefix = self.settings.get("output_prefix") or ""
             if output_prefix.startswith("file://"):
                 output_prefix = output_prefix[7:]
-            checkpoint_dir = f"{output_prefix.rstrip('/')}/checkpoint" if output_prefix else None
+            checkpoint_root = output_prefix
+            if checkpoint_root.startswith("s3://"):
+                _, _, key = checkpoint_root[len("s3://"):].partition("/")
+                storage_root = str(self.settings.get("storage_root") or "/var/lib/audiobook").rstrip("/")
+                checkpoint_root = f"{storage_root}/{key}" if key else storage_root
+            if not checkpoint_root:
+                storage_root = str(self.settings.get("storage_root") or "/var/lib/audiobook").rstrip("/")
+                checkpoint_root = f"{storage_root}/packages/{job_id}"
+            checkpoint_dir = f"{checkpoint_root.rstrip('/')}/checkpoint"
             # Page range (optional, 1-based inclusive)
             page_range = job.get("page_range") or job.get("metadata", {}).get("page_range")
             start_page = page_range[0] if page_range else None
@@ -701,6 +715,11 @@ class PrepWorker:
                 "claim_token": job.get("_claim_token"),
             },
         )
+        # #196: OCR page checkpoints are resume state, not payload — the
+        # package is published, so drop them. A failed attempt keeps them
+        # for the retry.
+        if checkpoint_dir:
+            shutil.rmtree(checkpoint_dir, ignore_errors=True)
 
         return package
 

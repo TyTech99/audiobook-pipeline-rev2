@@ -268,3 +268,29 @@ def list_objects(settings: Settings, prefix: str) -> list[dict]:
         }
         for item in response.get("Contents", [])
     ]
+
+
+def delete_prefix(settings: Settings, prefix: str) -> int:
+    """#196: delete every object under an s3:// prefix.
+
+    The coordinator is the only component allowed to remove objects: workers
+    hold presign-only rights (get/put, no delete), so job-scoped cleanup —
+    chapter checkpoints pruned on successful completion — runs here with the
+    service credential. Returns the number of objects removed.
+    """
+    if not settings.s3_endpoint or not settings.s3_bucket:
+        raise ApiError(503, "storage_disabled", "S3 is not configured")
+    bucket, key = _s3_uri(prefix)
+    if bucket != settings.s3_bucket:
+        raise ApiError(403, "forbidden", "prefix is outside the configured bucket")
+    client = _client(settings)
+    removed = 0
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=key):
+        objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        if not objects:
+            continue
+        client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+        removed += len(objects)
+    return removed
+
