@@ -16,7 +16,7 @@ import redis
 
 from package_contract import build_manifest
 from worker.common.llm_client import llm_settings_from_mapping
-from worker.common.settings import flatten_worker_settings
+from worker.common.settings import flatten_worker_settings, job_output_prefix
 from worker.common.storage import (
     _s3_key,
     download_bytes,
@@ -646,8 +646,11 @@ class PrepWorker:
             "abbyy_quality": abbyy_summaries,
         }
 
-        root = str(self.settings.get("storage_root") or "/var/lib/audiobook").rstrip("/")
-        output_prefix = self.settings.get("output_prefix") or f"file://{root}/packages/{job_id}/"
+        # #124: the coordinator chose the backend for this job; the queue
+        # message carries that choice as an s3:// or file:// prefix. Re-deriving
+        # a local path here is what kept every package on the worker's disk
+        # while the coordinator recorded nothing in the bucket.
+        output_prefix = job_output_prefix(self.settings, job)
         package_files = {
             "book.epub": package["epub"],
             "script.json": json.dumps(package["script"]),

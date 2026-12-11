@@ -205,3 +205,95 @@ def test_admit_unauthorized_request_rejected(app, sql, tmp_path):
     response = submit_convert(app, prep_id, headers={})
     assert response.status_code == 401
     assert app.app.state.redis.llen(CONVERT_QUEUE) == 0
+
+
+# --- #124: packages that live in object storage -----------------------------
+#
+# Once prep publishes s3:// (#124 P3), the coordinator has no local package
+# directory to validate. Admission materialises the prefix with the service
+# credential and runs the same contract; without this, every convert
+# submission against an S3 prep would 422 while the package is perfectly valid.
+
+
+def _s3_settings():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        s3_endpoint="http://127.0.0.1:9000",
+        s3_bucket="test-bucket",
+        s3_access_key="test-access",
+        s3_secret_key="test-secret",
+        s3_region="us-east-1",
+    )
+
+
+def _fake_bucket(monkeypatch, objects):
+    from coordinator.services import storage as storage_service
+
+    class _Body:
+        def __init__(self, data):
+            self._data = data
+
+        def read(self):
+            return self._data
+
+    class _Client:
+        def list_objects_v2(self, Bucket, Prefix):
+            return {
+                "Contents": [
+                    {"Key": key, "Size": len(data)}
+                    for key, data in objects.items()
+                    if key.startswith(Prefix)
+                ]
+            }
+
+        def get_object(self, Bucket, Key):
+            return {"Body": _Body(objects[Key])}
+
+    monkeypatch.setattr(storage_service, "_client", lambda settings: _Client())
+
+
+def test_admit_s3_package_validates_from_the_bucket(app, sql, tmp_path, monkeypatch):
+    from coordinator.services import admission
+
+    prep_id = str(uuid.uuid4())
+    pkg = write_package(tmp_path / "package")
+    prefix = f"packages/{prep_id}/"
+    insert_prep_job(sql, prep_id, f"s3://test-bucket/{prefix}")
+    objects = {prefix + item.name: item.read_bytes() for item in pkg.iterdir() if item.is_file()}
+    _fake_bucket(monkeypatch, objects)
+
+    with app.app.state.pool.connection() as conn:
+        returned = admission.admit_package(conn, prep_id, _s3_settings())
+
+    assert returned == f"s3://test-bucket/{prefix}"
+
+
+def test_admit_s3_package_still_rejects_a_tampered_object(app, sql, tmp_path, monkeypatch):
+    from coordinator.services import admission
+    from coordinator.errors import ApiError
+
+    prep_id = str(uuid.uuid4())
+    pkg = write_package(tmp_path / "package", tamper="book.epub")
+    prefix = f"packages/{prep_id}/"
+    insert_prep_job(sql, prep_id, f"s3://test-bucket/{prefix}")
+    objects = {prefix + item.name: item.read_bytes() for item in pkg.iterdir() if item.is_file()}
+    _fake_bucket(monkeypatch, objects)
+
+    with app.app.state.pool.connection() as conn:
+        with pytest.raises(ApiError) as exc:
+            admission.admit_package(conn, prep_id, _s3_settings())
+
+    assert exc.value.code == "package_corrupt"
+
+
+def test_admit_s3_package_without_storage_configured_is_rejected(app, sql):
+    from coordinator.services import admission
+    from coordinator.errors import ApiError
+
+    prep_id = str(uuid.uuid4())
+    insert_prep_job(sql, prep_id, f"s3://test-bucket/packages/{prep_id}/")
+    with app.app.state.pool.connection() as conn:
+        with pytest.raises(ApiError) as exc:
+            admission.admit_package(conn, prep_id, None)
+    assert exc.value.code == "package_incomplete"

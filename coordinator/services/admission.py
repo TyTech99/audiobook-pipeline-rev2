@@ -5,19 +5,23 @@ before anything is queued: a convert job may only reference a completed prep
 job whose package passes the package contract (manifest version, quality
 profile, artifact completeness, checksum integrity, semantic cross-references).
 
-Validation is transport-agnostic (#124 storage): it operates on the local
-artifact directory the prep job's package_url resolves to. No transport is
-built here — if the package is not accessible on this host, admission fails
-and the job is rejected before enqueue.
+Validation stays transport-agnostic (#124 storage): it was written against a
+local directory, so an `s3://` package is first materialised into a temporary
+directory with the coordinator's service credential, then validated unchanged.
+Without that, a prep job publishing to the bucket (#124 P3) could complete and
+still be refused at convert submission.
 """
 
 from __future__ import annotations
+
+import tempfile
 
 from psycopg import Connection
 
 from coordinator.errors import ApiError
 from package_contract import validate_package_dir
 
+from . import storage as storage_service
 from .jobs import _artifact_dir
 
 # Violation code -> HTTP status for the API error envelope. Anything unknown
@@ -32,12 +36,15 @@ _VIOLATION_STATUS = {
 }
 
 
-def admit_package(conn: Connection, prep_job_id: str) -> str:
+def admit_package(conn: Connection, prep_job_id: str, settings=None) -> str:
     """Validate that prep job ``prep_job_id`` produced an admissible package.
 
     Returns the prep job's package_url for the convert queue message. Raises
     ApiError (404/409/422) on any admission failure — the caller must not
     insert or queue anything when this raises.
+
+    ``settings`` is the coordinator's storage configuration. It is required
+    only for an `s3://` package_url, which is materialised for validation.
     """
     rows = conn.execute(
         "SELECT job_id, status, package_url, output_url "
@@ -58,6 +65,25 @@ def admit_package(conn: Connection, prep_job_id: str) -> str:
         raise ApiError(
             422, "package_incomplete", f"prep job {prep_job_id} has no package_url"
         )
+    if package_url.startswith("s3://"):
+        if settings is None or not storage_service.s3_configured(settings):
+            raise ApiError(
+                422,
+                "package_incomplete",
+                f"package_url {package_url} requires object storage, which is not configured",
+            )
+        # Containment (#125): a prep package is published under packages/.
+        # Completion already enforced it; re-check before reading the bucket.
+        if not package_url.startswith(f"s3://{settings.s3_bucket}/packages/"):
+            raise ApiError(
+                422,
+                "package_incomplete",
+                f"package_url {package_url} is not under the configured bucket's packages/ tree",
+            )
+        with tempfile.TemporaryDirectory(prefix="admission-") as scratch:
+            pkg_dir = storage_service.download_prefix(settings, package_url, scratch)
+            _validate(pkg_dir, prep_job_id)
+        return package_url
     pkg_dir = _artifact_dir(row)
     if pkg_dir is None:
         raise ApiError(
@@ -65,6 +91,12 @@ def admit_package(conn: Connection, prep_job_id: str) -> str:
             "package_incomplete",
             f"package_url {package_url} is not an accessible local path",
         )
+    _validate(pkg_dir, prep_job_id)
+    return package_url
+
+
+def _validate(pkg_dir: str, prep_job_id: str) -> None:
+    """Run the package contract over a materialised package directory."""
     violations = validate_package_dir(pkg_dir)
     if violations:
         code = violations[0].code
@@ -74,4 +106,3 @@ def admit_package(conn: Connection, prep_job_id: str) -> str:
             f"package for prep job {prep_job_id} failed admission validation",
             {"violations": [{"code": v.code, "message": v.message} for v in violations]},
         )
-    return package_url

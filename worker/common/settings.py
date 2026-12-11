@@ -63,7 +63,8 @@ def flatten_worker_settings(raw: dict) -> dict:
 
     worker_type = str(worker.get("type") or os.environ.get("WORKER_TYPE") or "prep").strip().lower()
     # output_prefix: processing.output_prefix, then STORAGE_ROOT-based default.
-    # Leave empty when unset so per-job code can append job_id under packages/ or audio/.
+    # This is a config fallback only — per-job code takes the coordinator's
+    # queue-message prefix through job_output_prefix() first (#124).
     output_prefix = str(processing.get("output_prefix") or "").strip()
     storage_root = str(
         storage.get("root") or os.environ.get("STORAGE_ROOT", "/var/lib/audiobook")
@@ -96,3 +97,35 @@ def flatten_worker_settings(raw: dict) -> dict:
         "s3_bucket": s3_bucket,
         "default_recipe_image": default_recipe_image,
     }
+
+
+# Job type -> the tree its output lands in. Mirrors the coordinator's
+# storage.output_prefix() table; kept here because the worker's fallback must
+# agree with the builder that wrote the queue message.
+_OUTPUT_TREES = {"prep": "packages", "convert": "audio"}
+
+
+def job_output_prefix(settings: dict, job: dict) -> str:
+    """The prefix this job's outputs go to, as the coordinator decided it.
+
+    The coordinator chooses the backend (#124): `s3://{bucket}/{packages|audio}/
+    {job_id}/` when object storage is configured, `file://{STORAGE_ROOT}/...`
+    otherwise. That choice rides on the queue message as `output_prefix`, and
+    the worker must act on it rather than re-derive a local path from its own
+    config — re-deriving is what silently kept every artifact on the worker's
+    disk while the coordinator believed it had published to the bucket.
+
+    The settings branch covers only an older coordinator message that carries
+    no prefix at all; the final branch keeps a bare development run working
+    with no coordinator-built message.
+    """
+    prefix = str(job.get("output_prefix") or "").strip()
+    if prefix:
+        return prefix
+    prefix = str(settings.get("output_prefix") or "").strip()
+    if prefix:
+        return prefix
+    job_type = str(job.get("type") or settings.get("worker_type") or "prep")
+    tree = _OUTPUT_TREES.get(job_type, "packages")
+    root = str(settings.get("storage_root") or "/var/lib/audiobook").rstrip("/")
+    return f"file://{root}/{tree}/{job.get('job_id')}/"

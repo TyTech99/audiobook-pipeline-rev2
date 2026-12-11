@@ -38,4 +38,5 @@ def presign_job_objects(
         job_id,
         row["type"],
         body.objects,
+        input_url=row["input_url"],
     )
