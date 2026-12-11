@@ -53,7 +53,9 @@ from common.annotation import (
     compose_tts_text,
     extract_cues_from_response,
     parse_annotation,
+    sanitize_direction,
 )
+from common import leak_gate
 from common.pkg import finalize_m4b, m4b_report
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -583,38 +585,256 @@ def acx_verdict(full_wav: pathlib.Path) -> dict[str, Any]:
     }
 
 
-# Instruct phrases that never legitimately appear in narration (#114):
-# hearing one means the engine continued the prompt text into speech.
-_PROMPT_LEAK_PHRASES = ("helpful assistant", "endofprompt", "radio narrator", "well-written article")
+# ---------------------------------------------------------------------------
+# Prompt-leak gate (#184): the engine continuing prompt text into speech
+# ---------------------------------------------------------------------------
+# The judgement lives in recipe/common/leak_gate.py — pure, shared with the
+# IndexTTS recipe. This side is the I/O and the wiring: whisper
+# transcription, coverage accounting, and where in main() the audio is gated.
+LEAK_GATE_DEFAULT_MODEL = "tiny"
+LEAK_GATE_ENGINE_PREFIX = "whisper-"
 
 
-def prompt_leak_check(retail_mp3: pathlib.Path) -> dict[str, Any]:
-    """Whisper-transcribe the retail sample and flag instruct leakage.
+def leak_gate_sample_seconds() -> float:
+    """LEAK_GATE_SAMPLE_SECONDS: 0 (default) hears the whole file.
 
-    Fail-loud gate: the transcript excerpt and found phrases land in the
-    QC report, and a leak fails the job (the delivered audio would read
-    the instruct aloud — worse than no audio). Whisper errors degrade to
-    a reported skip, never a crash.
+    A positive value hears that many seconds from the start AND from the
+    middle — the cost-bounded dev sample the issue allows, never just the
+    front of the book (#184 requirement 1).
     """
     try:
-        import warnings
+        return max(0.0, float(os.environ.get("LEAK_GATE_SAMPLE_SECONDS", "0")))
+    except ValueError:
+        return 0.0
 
-        import whisper
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model = whisper.load_model("tiny")
-            result = model.transcribe(str(retail_mp3), temperature=0)
-        text = " ".join((result.get("text") or "").split())
-        lowered = text.lower()
-        found = [p for p in _PROMPT_LEAK_PHRASES if p in lowered]
-        return {
-            "leaked": bool(found),
-            "phrases_found": found,
-            "transcript_excerpt": text[:300],
-        }
-    except Exception as exc:
-        return {"leaked": None, "error": str(exc)}
+def leak_gate_model_name() -> str:
+    return os.environ.get("LEAK_GATE_WHISPER_MODEL", LEAK_GATE_DEFAULT_MODEL) or LEAK_GATE_DEFAULT_MODEL
+
+
+def _slice_audio(path: pathlib.Path, start: float, seconds: float) -> pathlib.Path:
+    """Cut one sample window out of `path` (ffmpeg fast seek)."""
+    out = pathlib.Path(tempfile.mkdtemp(prefix="leak-gate-")) / "window.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}",
+            "-i", str(path), str(out),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out
+
+
+def transcribe(path: pathlib.Path) -> dict[str, Any]:
+    """Whisper-transcribe what the gate needs to hear of `path`.
+
+    I/O, injected into the gate — the judgement is pure. Whisper tiny on the
+    GPU (idle once synthesis is done); the weights are baked into the image
+    under LEAK_GATE_WHISPER_ROOT so an offline container can still gate.
+    Every error propagates: the gate fails closed (#184 requirement 2).
+    """
+    import warnings
+
+    import whisper
+
+    model_name = leak_gate_model_name()
+    windows = leak_gate.sample_windows(get_audio_duration(path), leak_gate_sample_seconds())
+    whole_file = len(windows) == 1 and windows[0][0] <= 0.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = whisper.load_model(
+            model_name,
+            device=get_device(),
+            download_root=os.environ.get("LEAK_GATE_WHISPER_ROOT") or None,
+        )
+        texts: list[str] = []
+        for start, seconds in windows:
+            source = path if whole_file else _slice_audio(path, start, seconds)
+            result = model.transcribe(str(source), temperature=0)
+            texts.append(" ".join((result.get("text") or "").split()))
+    return {
+        "text": " ".join(text for text in texts if text).strip(),
+        "seconds_checked": float(sum(seconds for _, seconds in windows)),
+        "engine": f"{LEAK_GATE_ENGINE_PREFIX}{model_name}",
+    }
+
+
+def gate_needles(
+    contract: AnnotationContract,
+    style: str,
+    base_instruct: str,
+    title: str,
+    author: str,
+    directions: list[str] | None = None,
+) -> list[leak_gate.Needle]:
+    """Needles from the strings THIS run fed the engine (#184).
+
+    Never a constant: the system prompt and endofprompt token, the declared
+    style, the composed instruct base, every per-segment direction the
+    annotator emitted (instruct2 mode only — zero_shot never sends them), the
+    title and author, and in zero_shot mode the reference transcript, which
+    is part of the live prompt_text.
+    """
+    reference = None
+    if synthesis_mode() == "zero_shot" and VOICE_TRANSCRIPT_PATH.exists():
+        reference = VOICE_TRANSCRIPT_PATH.read_text().strip() or None
+    engine_directions: list[str] = []
+    if synthesis_mode() == "instruct2":
+        for direction in directions or []:
+            clean = sanitize_direction(str(direction or ""), contract.max_direction_words)
+            if clean:
+                engine_directions.append(clean)
+    return leak_gate.build_needles(
+        system_prompt=SYSTEM_PROMPT,
+        endofprompt=ENDOFPROMPT,
+        style_base=style_base(style),
+        base_instruct=base_instruct,
+        directions=engine_directions,
+        title=title,
+        author=author,
+        reference_transcript=reference,
+    )
+
+
+def gate_audio(
+    path: pathlib.Path,
+    needles: list[leak_gate.Needle],
+    coverage: dict[str, Any],
+    *,
+    where: str,
+    account: bool = True,
+) -> dict[str, Any]:
+    """Gate one audio file; raise `leak_gate.GateFailure` when it must not ship.
+
+    `account=False` for audio whose seconds are already inside the chapter
+    coverage (the retail sample is an excerpt of the chapters).
+    """
+    model_label = f"{LEAK_GATE_ENGINE_PREFIX}{leak_gate_model_name()}"
+    try:
+        result = transcribe(path)
+    except Exception as exc:  # noqa: BLE001 — fails CLOSED, never "no leak"
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                transcribed=False,
+                engine=model_label,
+                verdict="error",
+                error=str(exc),
+                where=where,
+            ),
+            f"could not transcribe {where} ({path.name}): {exc}",
+        ) from exc
+
+    verdict = leak_gate.judge(result["text"], needles)
+    if account:
+        coverage["audio_checked_s"] = float(coverage.get("audio_checked_s") or 0.0) + float(
+            result.get("seconds_checked") or 0.0
+        )
+    if verdict["leaked"]:
+        first = verdict["hits"][0]
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                transcribed=True,
+                engine=result.get("engine") or model_label,
+                verdict="leak",
+                hits=verdict["hits"],
+                where=where,
+                transcript_excerpt=verdict.get("transcript_excerpt"),
+            ),
+            f"{where} narrates prompt text: {first['class']} needle {first['phrase']!r} "
+            f"at word {first['offset']} ({first['context']!r})",
+        )
+    return verdict
+
+
+def gate_credit(
+    path: pathlib.Path,
+    title: str,
+    author: str,
+    needles: list[leak_gate.Needle],
+    coverage: dict[str, Any],
+) -> dict[str, Any]:
+    """Gate the opening credits: the title and author must actually be read.
+
+    #175's ask — "Tradoop Try and High T.A.S.T.A.M. T.A.S. Book" shipped.
+    """
+    model_label = f"{LEAK_GATE_ENGINE_PREFIX}{leak_gate_model_name()}"
+    audio_needles = leak_gate.without_identity(needles)
+    where = "opening credits"
+    try:
+        result = transcribe(path)
+    except Exception as exc:  # noqa: BLE001 — fails CLOSED
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                transcribed=False,
+                engine=model_label,
+                verdict="error",
+                error=str(exc),
+                where=where,
+            ),
+            f"could not transcribe {where} ({path.name}): {exc}",
+        ) from exc
+
+    verdict = leak_gate.judge(result["text"], audio_needles)
+    credit = leak_gate.judge_credit(result["text"], title, author)
+    engine = result.get("engine") or model_label
+    if verdict["leaked"]:
+        first = verdict["hits"][0]
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                credit=credit,
+                transcribed=True,
+                engine=engine,
+                verdict="leak",
+                hits=verdict["hits"],
+                where=where,
+                transcript_excerpt=verdict.get("transcript_excerpt"),
+            ),
+            f"{where} narrates prompt text: {first['class']} needle {first['phrase']!r} "
+            f"at word {first['offset']} ({first['context']!r})",
+        )
+    if not credit["ok"]:
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                credit=credit,
+                transcribed=True,
+                engine=engine,
+                verdict="leak",
+                where=where,
+                transcript_excerpt=credit.get("transcript_excerpt"),
+            ),
+            "opening credits do not read the title/author "
+            f"(title {credit['title_ratio']:.2f}, author {credit['author_ratio']:.2f}, "
+            f"missing {credit['missing']})",
+        )
+    return credit
+
+
+def fail_on_gate(exc: leak_gate.GateFailure) -> int:
+    """Write the gate's measured verdict to qc-report.json and fail the job.
+
+    A leak is a failed take, never a warning: shipping audio that reads the
+    prompt aloud is worse than shipping nothing.
+    """
+    log.error("PROMPT LEAK GATE (%s): %s", exc.verdict, exc)
+    qc_path = output_layout()["qc_report"]
+    qc_path.parent.mkdir(parents=True, exist_ok=True)
+    qc_path.write_text(
+        json.dumps({"prompt_leak_gate": exc.block, "failed": "prompt_leak_gate"}, indent=2)
+    )
+    return 1
 
 
 def wav_to_mp3(input_path: pathlib.Path, output_path: pathlib.Path) -> None:
@@ -1384,6 +1604,34 @@ def main() -> int:
     if existing_checkpoints:
         log.info("Loaded %d chapter checkpoints from %s", len(existing_checkpoints), checkpoint_dir)
 
+    # Prompt-leak gate (#184): a restored checkpoint is audio an earlier
+    # attempt synthesized, and the gate runs after checkpointing for chapters
+    # mastered in THIS run — so a leak the first attempt caught is sitting in
+    # the checkpoint the retry trusts. Gate every restored checkpoint BEFORE
+    # it is used: one that narrates prompt text is dropped here (file
+    # deleted, chapter re-synthesized this run), never shipped untouched.
+    coverage = leak_gate.coverage_block(
+        chapters_total=sum(1 for ch in script["chapters"] if ch.get("segments")),
+        sample_seconds=leak_gate_sample_seconds(),
+    )
+    base_needles = gate_needles(contract, style, base_instruct, title, author)
+    for ch_num in sorted(existing_checkpoints):
+        cp_wav = existing_checkpoints[ch_num]
+        try:
+            gate_audio(cp_wav, base_needles, coverage, where=f"checkpoint chapter {ch_num}")
+        except leak_gate.GateFailure as exc:
+            if exc.verdict != "leak":
+                return fail_on_gate(exc)
+            log.error(
+                "PROMPT LEAK in checkpoint chapter %d: %s — dropping the checkpoint, "
+                "re-synthesizing this chapter",
+                ch_num, exc,
+            )
+            cp_wav.unlink(missing_ok=True)
+            del existing_checkpoints[ch_num]
+            continue
+        coverage["chapters_checked"] += 1
+
     # Stage 1 execution: annotate every non-checkpointed chapter BEFORE
     # task planning — chapters in parallel bounded by the declared LLM
     # seats, segments serial within a chapter with state passing (docs:
@@ -1432,6 +1680,22 @@ def main() -> int:
         log.info("LLM set but the engine declares no annotation contract — clean text")
     else:
         log.info("LLM annotation disabled (LLM_BASE_URL/LLM_MODEL not set), using clean text")
+
+    # The gate's needles now carry every per-segment direction the annotator
+    # emitted — the exact strings the engine is handed in instruct2 mode. A
+    # chapter restored from a checkpoint was gated above with the prompt-only
+    # set (its directions are not re-derived on a resumed run).
+    needles = gate_needles(
+        contract, style, base_instruct, title, author,
+        [
+            str((entry.get("cues") or {}).get("direction") or "")
+            for entry in annotation_cues.values()
+        ],
+    )
+    log.info(
+        "Prompt-leak gate: %d needles %s, sample_seconds=%s",
+        len(needles), leak_gate.needle_counts(needles), leak_gate_sample_seconds(),
+    )
 
     chains: list[list[tuple]] = []
     chapter_wav_lists: dict[int, list[pathlib.Path]] = {}
@@ -1573,6 +1837,14 @@ def main() -> int:
             continue
         mastered = mastered_dir / f"chapter-{ch['chapter']:03d}.wav"
         master_wav(ch["wav"], mastered)
+        # #184: gate the mastered chapter BEFORE checkpointing it. The
+        # checkpoint survives a failed attempt by design (#196/#201), so a
+        # leak found after the copy is a leak the retry ships untouched.
+        try:
+            gate_audio(mastered, needles, coverage, where=f"chapter {ch['chapter']}")
+        except leak_gate.GateFailure as exc:
+            return fail_on_gate(exc)
+        coverage["chapters_checked"] += 1
         # Checkpoint the mastered WAV for resume
         cp_path = checkpoint_dir / f"chapter-{ch['chapter']:03d}.wav"
         tmp_path = cp_path.with_suffix(".tmp")
@@ -1580,12 +1852,27 @@ def main() -> int:
         tmp_path.rename(cp_path)
         mastered_chapters.append(mastered)
         ch["mastered"] = mastered
-        log.info("Chapter %d mastered and checkpointed", ch["chapter"])
+        log.info("Chapter %d mastered, gated and checkpointed", ch["chapter"])
 
     mastered_opening = mastered_dir / "opening.wav"
     mastered_closing = mastered_dir / "closing.wav"
     master_wav(opening_wav, mastered_opening)
     master_wav(closing_wav, mastered_closing)
+
+    # #184 / #175: the opening credits must actually read this book's title
+    # and author — "Tradoop Try and High T.A.S.T.A.M. T.A.S. Book" shipped.
+    try:
+        credit = gate_credit(mastered_opening, title, author, needles, coverage)
+    except leak_gate.GateFailure as exc:
+        return fail_on_gate(exc)
+    log.info(
+        "Opening credits gated: title %.2f, author %.2f",
+        credit["title_ratio"], credit["author_ratio"],
+    )
+
+    coverage["audio_total_s"] = round(
+        sum(get_audio_duration(ch["mastered"]) for ch in chapter_info), 1
+    )
 
     # Stage 4: Packaging
     log.info("Packaging...")
@@ -1626,11 +1913,17 @@ def main() -> int:
     trim_to_duration(full_wav, layout["retail_sample"].with_suffix(".wav"), RETAIL_SAMPLE_SECONDS)
     wav_to_mp3(layout["retail_sample"].with_suffix(".wav"), layout["retail_sample"])
 
-    # Prompt-leak gate (#114): transcribe the retail sample and flag any
-    # instruct phrase — the ear report caught the narrator reading the
-    # style template and directions aloud; this makes it machine-catchable.
-    leak = prompt_leak_check(layout["retail_sample"])
-    log.info("Prompt-leak check: leaked=%s phrases=%s", leak.get("leaked"), leak.get("phrases_found"))
+    # Prompt-leak gate, final sweep (#184): the listener-facing retail sample
+    # is the one check that also hears the joins between chapters. Same
+    # needles, minus the title/author the credits legitimately say.
+    try:
+        gate_audio(
+            layout["retail_sample"], leak_gate.without_identity(needles), coverage,
+            where="retail sample", account=False,
+        )
+    except leak_gate.GateFailure as exc:
+        return fail_on_gate(exc)
+    coverage["retail_sample_checked_s"] = round(get_audio_duration(layout["retail_sample"]), 1)
 
     # Metadata
     output_metadata = {
@@ -1679,7 +1972,14 @@ def main() -> int:
         "acx_measurements": acx["measured"],
         "acx_checks": acx["checks"],
         "segment_failures": segment_failures,
-        "prompt_leak_check": leak,
+        "prompt_leak_gate": leak_gate.build_report_block(
+            needles=needles,
+            coverage=coverage,
+            credit=credit,
+            transcribed=True,
+            engine=f"{LEAK_GATE_ENGINE_PREFIX}{leak_gate_model_name()}",
+            verdict="pass",
+        ),
         "total_chapters": len(chapter_info),
         "total_segments": total_segments,
         "failed_segments": failed_segments,
@@ -1733,16 +2033,11 @@ def main() -> int:
     # Cleanup
     shutil.rmtree(temp_dir, ignore_errors=True)
 
-    # Fail loud on prompt leakage (#114): the report and transcript are
-    # already on disk; shipping audio that reads the instruct aloud is a
-    # failed take, not a warning.
-    if leak.get("leaked"):
-        log.error(
-            "PROMPT LEAK: the retail sample narrates instruct phrases %s — failing. Transcript: %s",
-            leak.get("phrases_found"), leak.get("transcript_excerpt"),
-        )
-        return 1
-
+    log.info(
+        "Prompt-leak gate passed: %d/%d chapters, %.1fs of %.1fs audio gated",
+        coverage["chapters_checked"], coverage["chapters_total"],
+        coverage["audio_checked_s"], coverage["audio_total_s"],
+    )
     log.info("Recipe complete in %.1fs: %s", time.time() - start_time, layout["m4b"])
     return 0
 
