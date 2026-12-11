@@ -114,20 +114,18 @@ def _line_geom(unit, line_text, line_index=0):
     return None
 
 
-# Defaults for the title-case floor (issue #175, round 4). Neither the plain
-# text nor the page geometry can separate a running header from a verse
-# refrain or a section title on its own: on a scanned page an OCR "size" is
-# the tallest word box, so the same 11pt line measures 7.4 or 9.8 depending
-# only on whether it contains a descender, and without geometry the shapes
-# are identical. So the default strips only a narrow, well-attested class and
-# narrates everything else: a running header that escapes is cosmetic,
+# Defaults for a repeated opening line (issue #175, round 5). Neither the
+# plain text nor the page geometry can tell a running header from a verse
+# refrain or a section title on one page: on a scanned page an OCR "size" is
+# the tallest word box, not a type size, so two lines set in the same 11pt
+# type measure 7.44 or 9.8 depending only on whether they contain a
+# descender, and that is never evidence of a smaller header. So the size
+# check is gone; a candidate is stripped only when it persists over at least
+# three pages (a running header does, a refrain or a section title does not)
+# and every other check holds. A running header that escapes is cosmetic;
 # deleted prose is not.
 _HEADER_MAX_CHARS = 60
 _HEADER_MIN_BODY_CHARS = 120
-# The candidate must measure at least this fraction of the body's size. Below
-# it the line is a smaller line -- a header set smaller than the body, a
-# caption, or the descender-less OCR artifact -- and is narrated.
-_HEADER_SIZE_FLOOR_RATIO = 0.9
 # Two pages put a line in the same vertical band when their y differ by at
 # most this much (OCR positions vary by ~3pt; one line of type is ~11-13pt).
 _HEADER_BAND_TOLERANCE_PT = 12.0
@@ -136,9 +134,8 @@ _SENTENCE_FINAL = (".", "!", "?", ",", ";", ":", "\u2014", "\u2013", "\u2026")
 _TRAILING_CLOSERS = "\"'\u201d\u2019)]}\u00bb"
 
 
-def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
+def running_lines(units, min_units=3, max_words=12,
                   header_band_tolerance_pt=_HEADER_BAND_TOLERANCE_PT,
-                  header_body_size_ratio=_HEADER_SIZE_FLOOR_RATIO,
                   header_max_chars=_HEADER_MAX_CHARS,
                   header_min_body_chars=_HEADER_MIN_BODY_CHARS):
     """Lines that open `min_units` or more pages: running headers that are neither upper case nor numbered
@@ -147,12 +144,11 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
     Leading and trailing roman numerals are stripped before comparison so that 'XI UNFINISHED VICTORY' and
     'XII UNFINISHED VICTORY' (and 'HISTORIAN'S TESTAMENT XI' / 'XII') are recognized as the same running header.
 
-    title_case_min_units: an optional lower floor for header-shaped lines -- short lines without terminal
-    sentence punctuation. Issue #175: a title-case running header on fewer than `min_units` pages (a 20-page
-    excerpt where the header opens only 2 pages) escaped both header_zone() and the repeat rule and was
-    narrated as body text. A refrain or a section title also opens two pages, so the floor is not evidence by
-    itself; every check of _is_header_candidate must hold too, and a check that cannot be evaluated (no
-    geometry, no page position, no box height) keeps the line. Unknown is not evidence."""
+    Issue #175, round 5: persistence over three or more pages is the evidence. A verse refrain or an
+    in-chapter section title opens one or two pages; a running header persists. Every candidate must also
+    pass the checks in _is_header_candidate (first line of the text block, same vertical band, short, no
+    sentence-final punctuation, enough body below), and a check that cannot be evaluated -- no geometry,
+    no page position -- keeps the line. Unknown is not evidence."""
     seen = {}
     for idx, u in enumerate(units):
         lines = u["text"].split("\n")
@@ -170,14 +166,11 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
 
     out = []
     for n, t, openings in seen.values():
-        if n >= min_units:
-            out.append(t)
-            continue
-        if title_case_min_units is None or n < title_case_min_units:
+        if n < min_units:
             continue
         if _is_header_candidate(openings, header_band_tolerance_pt,
-                                header_body_size_ratio, header_max_chars,
-                                header_min_body_chars):
+                                header_max_chars, header_min_body_chars,
+                                min_units):
             out.append(t)
     return tuple(out)
 
@@ -188,46 +181,41 @@ def _closes_thought(line):
     return s.endswith(_SENTENCE_FINAL)
 
 
-def _opening_geometry(unit, line, pos):
-    """(entry, body_size) for one opening line, or (None, None).
+def _opening_position(unit, line, pos):
+    """The y of one opening line on its page, or None.
 
-    body_size is the median of the measured sizes of the lines below the
-    candidate on that page -- the body around it, not the page's largest
-    line, so one display heading cannot widen the comparison.
+    Only the page position is read from geometry now. The measured size is
+    the tallest word box on the line, not a point size, so it cannot separate
+    a header from prose and is not evidence (issue #175, round 5).
     """
     geom = unit.get("geom")
     if not geom:
-        return None, None
+        return None
     entry = _line_geom(unit, line, pos)
-    if not entry or not entry.get("size") or entry.get("y") is None:
-        return None, None
-    k = next((i for i, g in enumerate(geom) if g is entry), None)
-    if k is None:
-        return entry, None
-    sizes = sorted(g["size"] for g in geom[k + 1:] if g and g.get("size"))
-    if not sizes:
-        return entry, None
-    return entry, sizes[len(sizes) // 2]
+    if not entry or entry.get("y") is None:
+        return None
+    return entry["y"]
 
 
-def _is_header_candidate(openings, band_tolerance_pt, body_size_ratio,
-                         max_chars, min_body_chars):
+def _is_header_candidate(openings, band_tolerance_pt, max_chars,
+                         min_body_chars, min_pages):
     """Does this run of repeated opening lines satisfy every default check?
 
     True only when every one of these holds on every page of the run:
 
     1. the line is the first line of the page's text block;
-    2. the identical normalised text opens at least two pages;
+    2. the identical normalised text opens at least ``min_pages`` pages;
     3. those pages put the line in the same vertical band;
     4. the line is at most ``max_chars`` characters;
     5. it carries no sentence-final punctuation;
-    6. at least ``min_body_chars`` characters of body follow it on the page;
-    7. its measured size is not smaller than the body text around it.
+    6. at least ``min_body_chars`` characters of body follow it on the page.
 
-    A check that cannot be evaluated -- no geometry, no page position, no box
-    height -- fails the rule. Unknown is not evidence: when in doubt, narrate.
+    Type size is deliberately not a check: an OCR "size" is the tallest word
+    box on the line, not a point size, so it cannot separate a header from
+    prose. A check that cannot be evaluated -- no geometry, no page position
+    -- fails the rule. Unknown is not evidence: when in doubt, narrate.
     """
-    if len(openings) < 2:
+    if len(openings) < min_pages:
         return False
     ys = []
     for _idx, pos, unit in openings:
@@ -243,12 +231,10 @@ def _is_header_candidate(openings, band_tolerance_pt, body_size_ratio,
         below = [ln.strip() for ln in lines[pos + 1:] if ln.strip()]
         if sum(len(ln) for ln in below) < min_body_chars:
             return False
-        entry, body_size = _opening_geometry(unit, line, pos)
-        if not entry or not body_size:
+        y = _opening_position(unit, line, pos)
+        if y is None:
             return False
-        if entry["size"] < body_size * body_size_ratio:
-            return False
-        ys.append(entry["y"])
+        ys.append(y)
     return max(ys) - min(ys) <= band_tolerance_pt
 
 
