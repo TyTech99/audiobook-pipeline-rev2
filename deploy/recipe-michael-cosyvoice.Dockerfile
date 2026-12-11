@@ -30,6 +30,12 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 ENV PYTHONPATH=/opt/cosyvoice/src:/opt/cosyvoice/src/third_party/Matcha-TTS:/opt/recipe
 
+# Prompt-leak gate (#184): bake whisper-tiny's weights. The gate runs
+# whisper on every chapter; a container without internet (the normal
+# deployment) would otherwise fail every job closed on a weights download.
+RUN python -c "import whisper; whisper.load_model('tiny', download_root='/opt/leak-gate/whisper')"
+ENV LEAK_GATE_WHISPER_ROOT=/opt/leak-gate/whisper
+
 COPY recipe/michael-cosyvoice /opt/recipe/michael-cosyvoice
 COPY recipe/common /opt/recipe/common
 

@@ -24,9 +24,17 @@ RUN pip install --no-cache-dir typing-extensions \
 # httpx is DECLARED, never transitive (#118): the annotation pass dials
 # the LLM endpoint from inside this container, and a missing transport
 # library fails silently as an all-neutral take without it.
-RUN pip install --no-cache-dir ./src httpx
+# openai-whisper: the prompt-leak gate (#184) transcribes the chapter audio
+# with whisper-tiny; without the package the gate fails every job closed.
+# Pinned to 20250625 — 20231117 needs pkg_resources at build time and fails.
+RUN pip install --no-cache-dir ./src httpx openai-whisper==20250625
 
 ENV PYTHONPATH=/opt/recipe
+
+# Prompt-leak gate (#184): bake whisper-tiny's weights so the gate never
+# downloads at run time (an offline container would fail every job closed).
+RUN python -c "import whisper; whisper.load_model('tiny', download_root='/opt/leak-gate/whisper')"
+ENV LEAK_GATE_WHISPER_ROOT=/opt/leak-gate/whisper
 
 COPY recipe/ggardner-indextts /opt/recipe/ggardner-indextts
 COPY recipe/common /opt/recipe/common

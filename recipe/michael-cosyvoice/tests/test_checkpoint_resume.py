@@ -186,10 +186,15 @@ def _install_fakes(monkeypatch, tmp_path, state):
             "checks": {},
         },
     )
-    monkeypatch.setattr(
-        run, "prompt_leak_check",
-        lambda path: {"leaked": False, "phrases_found": [], "transcript_excerpt": ""},
-    )
+    # #184: the gate transcribes through run.transcribe. This book's own
+    # title/author must come back in the opening credits; every chapter is
+    # clean narration (the gate is not what this test is about).
+    def fake_transcribe(path):
+        name = pathlib.Path(path).name
+        text = "Test Book by Test Author, an audiobook." if name == "opening.wav" else "Clean narration."
+        return {"text": text, "seconds_checked": 1.0, "engine": "whisper-tiny"}
+
+    monkeypatch.setattr(run, "transcribe", fake_transcribe)
     return output_dir, calls
 
 
