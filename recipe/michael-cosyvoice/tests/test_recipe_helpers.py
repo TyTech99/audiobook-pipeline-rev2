@@ -211,3 +211,39 @@ def test_output_layout():
     assert layout["retail_sample"].name == "retail-sample.mp3"
     assert layout["metadata"].name == "metadata.json"
     assert layout["qc_report"].name == "qc-report.json"
+
+
+
+def test_mastering_chain_reads_yaml():
+    # The mastering-chain.yaml is the single source of truth for the chain.
+    chain = run.mastering_chain()
+    assert chain, "mastering_chain() returned empty"
+    stages = {s.get("filter"): s.get("params") or {} for s in chain.get("chain") or []}
+    assert "loudnorm" in stages
+    assert "aresample" in stages
+
+
+def test_mastering_target_lufs_from_yaml():
+    assert run.mastering_target_lufs() == -16.0
+
+
+def test_mastering_loudnorm_params_from_yaml():
+    params = run.mastering_loudnorm_params()
+    assert params.get("I") == -16
+    assert params.get("TP") == -3
+    assert params.get("LRA") == 11
+    assert params.get("linear") is True
+
+
+def test_mastering_filter_uses_yaml_values():
+    af = run.mastering_filter()
+    assert "I=-16" in af
+    assert "TP=-3" in af
+    assert "LRA=11" in af
+    assert "linear=true" in af
+    assert "aresample=44100" in af
+
+
+def test_mastering_target_lufs_falls_back_when_missing(monkeypatch):
+    monkeypatch.setattr(run, "mastering_chain", lambda: {})
+    assert run.mastering_target_lufs() == -18.0
