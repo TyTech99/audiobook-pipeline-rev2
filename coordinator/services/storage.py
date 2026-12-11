@@ -252,6 +252,78 @@ def validate_upload_format(filename: str, allowed_formats) -> str:
     return suffix
 
 
+def upload_key(upload_id, filename: str) -> str:
+    """Every S3-configured upload lands under submissions/{id}/{safe name}."""
+    return f"{_SUBMISSIONS}/{upload_id}/{safe_upload_name(filename)}"
+
+
+def save_upload_s3(settings: Settings, upload_id, filename, source, max_bytes: int, allowed_formats) -> int:
+    """Stream one upload to the configured bucket, enforcing the byte cap.
+
+    The #213 INPUT seam: with S3 configured the coordinator is not the reader
+    of its own uploads — the prep worker fetches the object with a
+    coordinator-presigned GET. So the bytes go to the bucket (the shared
+    store both hosts can reach) and never to the coordinator's disk.
+
+    Format and filename are validated before any object is created; the cap
+    is checked per chunk while streaming, and a partially uploaded object is
+    removed when the stream fails or overshoots. Returns the byte count.
+    """
+    safe_name = safe_upload_name(filename)
+    validate_upload_format(safe_name, allowed_formats)
+    if not settings.s3_access_key or not settings.s3_secret_key:
+        raise ApiError(503, "storage_disabled", "S3 credentials are not configured")
+    key = upload_key(upload_id, safe_name)
+    client = _client(settings)
+    reader = _CappedReader(source, max_bytes)
+    try:
+        client.upload_fileobj(
+            reader,
+            Bucket=settings.s3_bucket,
+            Key=key,
+        )
+    except _UploadTooLarge:
+        _delete_quietly(client, settings.s3_bucket, key)
+        raise ApiError(413, "upload_too_large", f"upload exceeds {max_bytes} bytes")
+    except Exception:
+        _delete_quietly(client, settings.s3_bucket, key)
+        raise
+    return reader.written
+
+
+class _UploadTooLarge(Exception):
+    """Raised inside the capped reader when the stream exceeds the byte cap."""
+
+
+class _CappedReader:
+    """File-like wrapper that counts bytes and raises past the cap.
+
+    boto3's upload_fileobj only needs read(); the cap fires mid-stream so an
+    oversized chunked request cannot slip past the Content-Length check.
+    """
+
+    def __init__(self, source, max_bytes: int):
+        self._source = source
+        self._max_bytes = max_bytes
+        self.written = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._source.read(size)
+        if not chunk:
+            return b""
+        self.written += len(chunk)
+        if self.written > self._max_bytes:
+            raise _UploadTooLarge()
+        return chunk
+
+
+def _delete_quietly(client, bucket: str, key: str) -> None:
+    try:
+        client.delete_object(Bucket=bucket, Key=key)
+    except Exception:
+        pass  # cleanup is best-effort; the original error is what matters
+
+
 def save_upload(upload_id, filename, source, max_bytes: int, allowed_formats) -> tuple[str, int]:
     """Stream one upload into its id-scoped directory, enforcing the byte cap.
 
