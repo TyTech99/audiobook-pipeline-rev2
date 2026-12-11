@@ -203,3 +203,17 @@ def test_indextts_gate_passes_a_clean_take(monkeypatch, tmp_path):
     assert block["credit"]["ok"] is True
     assert block["coverage"]["chapters_checked"] == block["coverage"]["chapters_total"] == 2
     assert block["needles"]["direction"] == 1
+
+
+def test_indextts_gate_fails_an_empty_transcript(monkeypatch, tmp_path):
+    # Same cert finding on this recipe: "" must not read as clean.
+    output_dir, _ = _install(monkeypatch, tmp_path, {"chapter-002.wav": ""})
+
+    exit_code = run.main()
+
+    assert exit_code == 1
+    block = json.loads((output_dir / "qc-report.json").read_text())["prompt_leak_gate"]
+    assert block["verdict"] == "unverified"
+    assert "no words returned" in block["error"]
+    statuses = {c["where"]: c["status"] for c in block["chapters"]}
+    assert statuses["chapter 2"] == "empty"

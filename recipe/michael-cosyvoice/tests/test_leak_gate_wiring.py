@@ -86,7 +86,7 @@ def _key(path) -> str:
     return f"checkpoint/{p.name}" if p.parent.name == "checkpoint" else p.name
 
 
-def _install(monkeypatch, tmp_path, transcripts, *, fail_names=()):
+def _install(monkeypatch, tmp_path, transcripts, *, fail_names=(), seconds_checked=1.0):
     """Fake engine + stubbed audio stages + a fake transcriber.
 
     `transcripts` maps a transcriber key (`_key`) to the text whisper "heard";
@@ -178,7 +178,8 @@ def _install(monkeypatch, tmp_path, transcripts, *, fail_names=()):
             text = CREDIT
         else:
             text = CLEAN
-        return {"text": text, "seconds_checked": 1.0, "engine": "whisper-tiny"}
+        seconds = seconds_checked.get(key, 1.0) if isinstance(seconds_checked, dict) else seconds_checked
+        return {"text": text, "seconds_checked": seconds, "engine": "whisper-tiny"}
 
     monkeypatch.setattr(run, "transcribe", fake_transcribe)
     return output_dir, calls
@@ -309,3 +310,63 @@ def test_prompt_leak_gate_passes_a_clean_take(monkeypatch, tmp_path):
     assert block["coverage"]["sample_seconds"] == 0
     assert block["coverage"]["retail_sample_checked_s"] == 1.0
     assert qc["total_chapters"] == 3
+
+
+def test_prompt_leak_gate_fails_an_empty_transcript(monkeypatch, tmp_path):
+    # Cert finding: whisper returning "" made the chapter "pass" — exit 0 and
+    # 3/3 coverage, so the QC report claimed a chapter was heard when no word
+    # came back. Unverified must never read as clean.
+    output_dir, _ = _install(monkeypatch, tmp_path, {"chapter-002.wav": ""})
+
+    exit_code = run.main()
+
+    assert exit_code == 1
+    qc = _qc(output_dir)
+    block = qc["prompt_leak_gate"]
+    assert block["verdict"] == "unverified"
+    assert block["transcribed"] is True
+    assert "could not verify" in block["error"].lower()
+    assert "no words" in block["error"].lower()
+    assert block["coverage"]["chapters_checked"] < block["coverage"]["chapters_total"]
+    # Per-chapter verification is written down: chapter 2 is empty, chapter 1
+    # was heard.
+    statuses = {c["where"]: c["status"] for c in block["chapters"]}
+    assert statuses["chapter 2"] == "empty"
+    assert statuses["chapter 1"] == "verified"
+    assert "min_words_per_second" in block["verification"]
+
+
+def test_prompt_leak_gate_fails_a_transcript_too_short_for_the_audio(monkeypatch, tmp_path):
+    # Ten minutes of audio, a dozen words back: the take or the transcriber is
+    # broken. The density floor is 25x below normal narration, so only broken
+    # audio trips it.
+    output_dir, _ = _install(
+        monkeypatch,
+        tmp_path,
+        {"chapter-003.wav": "a dozen words only and nothing else follows after the first"},
+        seconds_checked={"chapter-003.wav": 600.0},
+    )
+
+    exit_code = run.main()
+
+    assert exit_code == 1
+    qc = _qc(output_dir)
+    block = qc["prompt_leak_gate"]
+    assert block["verdict"] == "unverified"
+    assert "only 11 words in 600s" in block["error"]
+    statuses = {c["where"]: c["status"] for c in block["chapters"]}
+    assert statuses["chapter 3"] == "sparse"
+    assert statuses["chapter 1"] == "verified"
+
+
+def test_prompt_leak_gate_reports_every_chapter_verified(monkeypatch, tmp_path):
+    # Negative control for the new rule: a clean, plausibly-worded take stays
+    # verified chapter by chapter, so the rule cannot fail a good book.
+    output_dir, _ = _install(monkeypatch, tmp_path, {})
+
+    exit_code = run.main()
+
+    assert exit_code == 0
+    block = _qc(output_dir)["prompt_leak_gate"]
+    assert [c["status"] for c in block["chapters"]] == ["verified"] * 3
+    assert all(c["words"] > 0 for c in block["chapters"])

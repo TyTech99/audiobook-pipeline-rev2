@@ -699,6 +699,26 @@ def gate_needles(
     )
 
 
+def _unverified_message(where: str, check: dict[str, Any]) -> str:
+    """The distinct "we could not hear anything" failure (#184 cert).
+
+    Not a leak and not a transcriber error: the transcript came back, and it
+    holds nothing (or almost nothing) for the audio.  Unverified is not clean.
+    """
+    if check["status"] == "empty":
+        return (
+            f"could not verify {where}: no words returned for "
+            f"{check['audio_checked_s']:g}s of audio — the take is silent, the audio is "
+            "broken, or the transcriber failed silently"
+        )
+    rate = float(check["words_per_second"] or 0.0)
+    return (
+        f"could not verify {where}: only {check['words']} words in "
+        f"{check['audio_checked_s']:g}s ({rate:.2f} words/s) — far below narration "
+        "(about 2.5-3 words/s); the take or the transcription is broken"
+    )
+
+
 def gate_audio(
     path: pathlib.Path,
     needles: list[leak_gate.Needle],
@@ -728,6 +748,29 @@ def gate_audio(
             ),
             f"could not transcribe {where} ({path.name}): {exc}",
         ) from exc
+
+    # Verification before judgement (#184 cert): a transcript with no words —
+    # or a handful for a long file — is unverified, and unverified must not
+    # read as clean. Recorded per chapter either way, so the report shows
+    # which chapters were actually heard.
+    check = leak_gate.check_transcript(result["text"], result.get("seconds_checked"))
+    if account:
+        coverage.setdefault("chapters", []).append({"where": where, **check})
+    if check["status"] != "verified":
+        reason = _unverified_message(where, check)
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                transcribed=True,
+                engine=result.get("engine") or model_label,
+                verdict="unverified",
+                error=reason,
+                where=where,
+                transcript_excerpt=result.get("text") or "",
+            ),
+            reason,
+        )
 
     verdict = leak_gate.judge(result["text"], needles)
     if account:
@@ -783,8 +826,26 @@ def gate_credit(
             f"could not transcribe {where} ({path.name}): {exc}",
         ) from exc
 
+    check = leak_gate.check_transcript(result["text"], result.get("seconds_checked"))
+    if check["status"] != "verified":
+        reason = _unverified_message(where, check)
+        raise leak_gate.GateFailure(
+            leak_gate.build_report_block(
+                needles=needles,
+                coverage=coverage,
+                transcribed=True,
+                engine=result.get("engine") or model_label,
+                verdict="unverified",
+                error=reason,
+                where=where,
+                transcript_excerpt=result.get("text") or "",
+            ),
+            reason,
+        )
+
     verdict = leak_gate.judge(result["text"], audio_needles)
     credit = leak_gate.judge_credit(result["text"], title, author)
+    credit["verification"] = check
     engine = result.get("engine") or model_label
     if verdict["leaked"]:
         first = verdict["hits"][0]

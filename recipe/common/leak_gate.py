@@ -31,6 +31,8 @@ __all__ = [
     "GateFailure",
     "IDENTITY_CLASSES",
     "MIN_CONTAINMENT_WORDS",
+    "MIN_WORDS_PER_SECOND",
+    "VERIFICATION_RULE",
     "NEEDLE_CLASSES",
     "Needle",
     "REFERENCE_PROXIMITY_WORDS",
@@ -38,6 +40,7 @@ __all__ = [
     "WINDOW_WORDS",
     "build_needles",
     "build_report_block",
+    "check_transcript",
     "coverage_block",
     "judge",
     "judge_credit",
@@ -94,6 +97,21 @@ _STOPWORDS = frozenset(
 #: fragments ("Even pace") are not distinctive enough to accuse a take of
 #: narrating them.
 MIN_NEEDLE_WORDS = 3
+
+#: Verification floor (#184 cert finding).  A transcript with NO words means
+#: nobody heard anything: whisper failed, the take is silent, or the audio is
+#: corrupt — and an unverified chapter must never read as clean.  The density
+#: floor catches the same failure with a few stray words: narration runs about
+#: 2.5-3 words per second, so 0.1 words/s is 25x below it — a dozen words in
+#: ten minutes trips it, a slow or pause-heavy chapter does not.
+MIN_WORDS = 1
+MIN_WORDS_PER_SECOND = 0.1
+VERIFICATION_RULE = (
+    "a chapter is verified when whisper returned at least "
+    f"{MIN_WORDS} word and at least {MIN_WORDS_PER_SECOND} words per second "
+    "of the audio the gate heard; an empty transcript, or one too short for "
+    "its audio, fails the job as unverified"
+)
 
 
 @dataclass(frozen=True)
@@ -223,6 +241,39 @@ def without_identity(needles: Sequence[Needle]) -> list[Needle]:
     is `judge_credit`'s question, not a leak.
     """
     return [n for n in needles if n.klass not in IDENTITY_CLASSES]
+
+
+# ---------------------------------------------------------------------------
+# Verification: was there anything to judge at all?
+# ---------------------------------------------------------------------------
+
+
+def check_transcript(text: str | None, seconds_checked: float = 0.0) -> dict[str, Any]:
+    """Was speech actually heard in the audio the gate transcribed?
+
+    `status` is `verified`, `empty` (no words at all) or `sparse` (words, but
+    far too few for the seconds heard).  Every chapter's status is written to
+    the QC report: coverage is a claim about what was verified, so it must be
+    visible which chapters were, not just how many.
+    """
+    words = len(words_of(text))
+    try:
+        seconds = max(0.0, float(seconds_checked or 0.0))
+    except (TypeError, ValueError):
+        seconds = 0.0
+    words_per_second = (words / seconds) if seconds > 0 else None
+    if words < MIN_WORDS:
+        status = "empty"
+    elif words_per_second is not None and words_per_second < MIN_WORDS_PER_SECOND:
+        status = "sparse"
+    else:
+        status = "verified"
+    return {
+        "status": status,
+        "words": words,
+        "audio_checked_s": round(seconds, 1),
+        "words_per_second": round(words_per_second, 3) if words_per_second is not None else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +434,7 @@ def coverage_block(chapters_total: int, sample_seconds: float = 0.0) -> dict[str
         "audio_total_s": 0.0,
         "sample_seconds": float(sample_seconds or 0.0),
         "retail_sample_checked_s": 0.0,
+        "chapters": [],
     }
 
 
@@ -398,6 +450,7 @@ def build_report_block(
     hits: Sequence[dict[str, Any]] | None = None,
     where: str | None = None,
     transcript_excerpt: str | None = None,
+    chapters: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The QC report's `prompt_leak_gate` block — measured, never implied."""
     block: dict[str, Any] = {
@@ -416,7 +469,16 @@ def build_report_block(
         "transcribed": bool(transcribed),
         "engine": engine,
         "verdict": verdict,
+        "verification": {
+            "rule": VERIFICATION_RULE,
+            "min_words": MIN_WORDS,
+            "min_words_per_second": MIN_WORDS_PER_SECOND,
+        },
     }
+    if chapters is None:
+        chapters = coverage.get("chapters") or []
+    if chapters:
+        block["chapters"] = list(chapters)
     if where:
         block["where"] = where
     if hits:

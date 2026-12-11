@@ -18,8 +18,10 @@ What these pin:
 from __future__ import annotations
 
 from common.leak_gate import (
+    MIN_WORDS_PER_SECOND,
     build_needles,
     build_report_block,
+    check_transcript,
     coverage_block,
     judge,
     judge_credit,
@@ -212,3 +214,20 @@ def test_report_block_declares_coverage_not_implies_it():
     assert block["coverage"]["audio_checked_s"] == 120.0
     assert block["needles"]["system"] == 2
     assert block["transcribed"] is True
+
+
+def test_check_transcript_statuses():
+    # Empty is unverified, not clean (cert finding: "" passed the gate).
+    assert check_transcript("", 120.0)["status"] == "empty"
+    assert check_transcript("   ", 120.0)["status"] == "empty"
+    assert check_transcript("...", 120.0)["status"] == "empty"
+    # Normal narration (~2.5-3 words/s) is verified.
+    normal = " ".join(["word"] * 600)
+    assert check_transcript(normal, 240.0)["status"] == "verified"
+    # A dozen words for ten minutes is a broken take, not a quiet one.
+    sparse = check_transcript(" ".join(["word"] * 12), 600.0)
+    assert sparse["status"] == "sparse"
+    assert sparse["words"] == 12
+    assert sparse["words_per_second"] < MIN_WORDS_PER_SECOND
+    # No duration means no density claim; words alone decide.
+    assert check_transcript("two words", 0)["status"] == "verified"
