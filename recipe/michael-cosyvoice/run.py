@@ -2007,7 +2007,11 @@ def main() -> int:
     # QC report
     # QC: MEASURE the final audiobook against the documented ACX spec
     # (#113-class fix: the old report hardcoded acx_compliant=true).
-    acx = acx_verdict(full_wav)
+    # ACX compliance is measured on the shipped deliverable, not the
+    # pre-encode WAV (#183): the AAC encode inside the M4B can move loudness
+    # and true peak across the window, so the verdict must read the bytes
+    # that actually ship.
+    acx = acx_verdict(layout["m4b"])
     log.info(
         "ACX measured: LUFS=%s peak=%s dB floor=%s dB -> compliant=%s",
         acx["measured"]["integrated_lufs"], acx["measured"]["true_peak_db"],
@@ -2029,6 +2033,9 @@ def main() -> int:
 
     qc_report = {
         "acx_compliant": acx["acx_compliant"],
+        # Which file the verdict measured (#183): the shipped M4B bytes,
+        # not the pre-encode WAV. Recorded so the report is auditable.
+        "acx_measured_file": str(layout["m4b"]),
         "reference_hash": f"sha256:{__import__('hashlib').sha256(VOICE_PATH.read_bytes()).hexdigest()}",
         "acx_measurements": acx["measured"],
         "acx_checks": acx["checks"],
