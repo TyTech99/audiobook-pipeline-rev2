@@ -102,12 +102,19 @@ normalization:
   running_header_max_words: 12
   # Title similarity (0-1) for header detection.
   header_title_similarity: 0.9
-  # Geometry-based title-case header floor (#175 / COS ask A32): a title-case
-  # line opening fewer than running_header_min_pages pages is a header only
-  # when it sits in the top band (this many pt from the page top) at a size
-  # below header_body_size_ratio x the page's body text.
-  header_top_band_pt: 90.0
+  # Title-case header floor (#175, round 4): a title-case line opening fewer
+  # than running_header_min_pages pages is a header only when every check
+  # passes: first line of the text block, identical text on at least this many
+  # pages, same vertical band (within this many points), at most
+  # header_max_chars characters, no sentence-final punctuation, at least
+  # header_min_body_chars characters of body below, and a measured size not
+  # below header_body_size_ratio x the body's size. A check that cannot be
+  # evaluated keeps the line.
+  title_case_min_pages: 2
+  header_band_tolerance_pt: 12.0
   header_body_size_ratio: 0.9
+  header_max_chars: 60
+  header_min_body_chars: 120
 
 epub:
   max_files: 1000

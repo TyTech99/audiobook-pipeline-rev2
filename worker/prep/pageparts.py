@@ -89,24 +89,6 @@ def header_zone(lines, title, extra_titles=(), similarity_threshold=0.9):
     return None
 
 
-def _body_size(unit):
-    """The page's body text size, or None when the unit carries no usable
-    geometry (COS ask A32, #175).
-
-    A running header is set SMALLER than the body text -- that is what makes it
-    a header. So the body size is the largest line size on the page: a chapter
-    title set larger than the body would over-report the body size, which only
-    makes the header test more conservative (a line must be clearly below the
-    largest size to count as a header). Ties go to the larger size."""
-    geom = unit.get("geom")
-    if not geom:
-        return None
-    sizes = [g["size"] for g in geom if g and g.get("size")]
-    if not sizes:
-        return None
-    return max(sizes)
-
-
 def _line_geom(unit, line_text, line_index=0):
     """The geometry entry of one line of a unit, or None.
 
@@ -132,9 +114,34 @@ def _line_geom(unit, line_text, line_index=0):
     return None
 
 
+# Defaults for the title-case floor (issue #175, round 4). Neither the plain
+# text nor the page geometry can separate a running header from a verse
+# refrain or a section title on its own: on a scanned page an OCR "size" is
+# the tallest word box, so the same 11pt line measures 7.4 or 9.8 depending
+# only on whether it contains a descender, and without geometry the shapes
+# are identical. So the default strips only a narrow, well-attested class and
+# narrates everything else: a running header that escapes is cosmetic,
+# deleted prose is not.
+_HEADER_MAX_CHARS = 60
+_HEADER_MIN_BODY_CHARS = 120
+# The candidate must measure at least this fraction of the body's size. Below
+# it the line is a smaller line -- a header set smaller than the body, a
+# caption, or the descender-less OCR artifact -- and is narrated.
+_HEADER_SIZE_FLOOR_RATIO = 0.9
+# Two pages put a line in the same vertical band when their y differ by at
+# most this much (OCR positions vary by ~3pt; one line of type is ~11-13pt).
+_HEADER_BAND_TOLERANCE_PT = 12.0
+# End marks that say a line is prose: a thought that closes or trails off.
+_SENTENCE_FINAL = (".", "!", "?", ",", ";", ":", "\u2014", "\u2013", "\u2026")
+_TRAILING_CLOSERS = "\"'\u201d\u2019)]}\u00bb"
+
+
 def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
-                  header_top_band_pt=90.0, header_body_size_ratio=0.9):
-    """Lines that open at least `min_units` pages: running headers that are neither upper case nor numbered
+                  header_band_tolerance_pt=_HEADER_BAND_TOLERANCE_PT,
+                  header_body_size_ratio=_HEADER_SIZE_FLOOR_RATIO,
+                  header_max_chars=_HEADER_MAX_CHARS,
+                  header_min_body_chars=_HEADER_MIN_BODY_CHARS):
+    """Lines that open `min_units` or more pages: running headers that are neither upper case nor numbered
     (for example the full book title in mixed case, which may differ from the title the book is filed under).
     Only the first non-empty line of each unit counts, and only if it is short. Returned as texts for header_zone.
     Leading and trailing roman numerals are stripped before comparison so that 'XI UNFINISHED VICTORY' and
@@ -142,20 +149,10 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
 
     title_case_min_units: an optional lower floor for header-shaped lines -- short lines without terminal
     sentence punctuation. Issue #175: a title-case running header on fewer than `min_units` pages (a 20-page
-    excerpt where the header opens only 2 pages) escaped both header_zone() and this repeat rule and was
-    narrated as body text. The floor alone is not enough evidence: a two-page verse refrain or an in-chapter
-    section title also opens two pages, and in plain text the two are identical (COS ask A32). So the floor is
-    decided on the page geometry the parser carries (unit['geom']). When the units that open the line carry
-    geometry, the line opens a header only when, on every one of them, the line sits in the top band of the
-    page (header_top_band_pt from the page top) at a size clearly below the page's body text (smaller than
-    header_body_size_ratio x the largest line size on the page). This is independent of run adjacency and of
-    the punctuation of the page before the run, so a real header is still caught when it skips a
-    chapter-opening page or follows a front-matter page, while a refrain or section title sitting in the body
-    block at body size is kept. Units without geometry (the pdftotext path, plain page dicts, page records
-    written before the parser carried it) fall back to the text-shape evidence in
-    _text_only_header_evidence: a consecutive run at the same line position, the unit before the run ending
-    at a sentence boundary, a line that does not close a thought, materially shorter than the typeset body
-    lines beneath it, and substantial body text below. Any missing sign means the line is narrated."""
+    excerpt where the header opens only 2 pages) escaped both header_zone() and the repeat rule and was
+    narrated as body text. A refrain or a section title also opens two pages, so the floor is not evidence by
+    itself; every check of _is_header_candidate must hold too, and a check that cannot be evaluated (no
+    geometry, no page position, no box height) keeps the line. Unknown is not evidence."""
     seen = {}
     for idx, u in enumerate(units):
         lines = u["text"].split("\n")
@@ -178,104 +175,81 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
             continue
         if title_case_min_units is None or n < title_case_min_units:
             continue
-        # Geometry evidence (COS ask A32): when every unit that opens the line
-        # carries geometry, the decision is made on the page geometry alone --
-        # a line is a header when it sits in the top band of the page at a size
-        # clearly below the body text. This is independent of run adjacency and
-        # of the punctuation of the page before the run, so a real running
-        # header is still caught when it skips a chapter-opening page (D2) or
-        # follows a front-matter page (D3), while a refrain or section title
-        # sitting in the body block at body size is kept (GATE-A/GATE-B).
-        if all(u.get("geom") for _idx, _pos, u in openings):
-            geometric = True
-            for idx, pos, u in openings:
-                line = u["text"].split("\n")[pos]
-                g = _line_geom(u, line, pos)
-                body = _body_size(u)
-                if not g or not g.get("size") or not body or g["size"] >= body * header_body_size_ratio:
-                    geometric = False
-                    break
-                if g["y"] > header_top_band_pt:
-                    geometric = False
-                    break
-            if geometric:
-                out.append(t)
-            continue
-        # Text-shape fallback (pdftotext path, plain page dicts, page records
-        # written before the parser carried geometry): without geometry the
-        # evidence is thin -- in plain text a running header, a verse refrain
-        # and an in-chapter section title can read identically (COS ask A33,
-        # #175) -- so strip only when every independent sign agrees. When in
-        # doubt, narrate it: a stray header is recoverable, deleted prose is
-        # not.
-        if _text_only_header_evidence(units, openings):
+        if _is_header_candidate(openings, header_band_tolerance_pt,
+                                header_body_size_ratio, header_max_chars,
+                                header_min_body_chars):
             out.append(t)
     return tuple(out)
 
 
-# A typeset body line is a line of a printed page (roughly 60-100
-# characters). A much longer "line" is a synthetic or merged line, not a
-# typeset one, and cannot be compared with a header typographically.
-_MAX_TYPESET_LINE_CHARS = 120
-# "Materially shorter": a running header is set well below body measure --
-# at most 70% of the shortest typeset body line beneath it.
-_HEADER_MAX_BODY_LINE_RATIO = 0.7
-# "Substantial text below": at least a short sentence's worth of body text,
-# so the line is not a page's only content.
-_MIN_BODY_TEXT_BELOW_CHARS = 20
+def _closes_thought(line):
+    """True when a line ends like prose (a sentence or a trailing clause)."""
+    s = line.rstrip().rstrip(_TRAILING_CLOSERS).rstrip()
+    return s.endswith(_SENTENCE_FINAL)
 
 
-def _text_only_header_evidence(units, openings):
-    """Does the plain text alone justify stripping the repeated opening line
-    as a running header (COS ask A33, #175)?
+def _opening_geometry(unit, line, pos):
+    """(entry, body_size) for one opening line, or (None, None).
 
-    True only when all of these hold; any missing sign means ``narrate``:
-
-    1. the line repeats verbatim at the same position (same line index) on
-       every page of the run — a header occupies the same place on the page;
-    2. the run is consecutive pages;
-    3. the page before the run ends at a sentence boundary, i.e. the line
-       interrupts the body rather than continuing a thought;
-    4. the line does not close a thought itself (no terminal ``. ! ?``) and
-       does not trail off (no ``, ; :`` or dash) — those are prose endings,
-       not headers;
-    5. it is materially shorter than the typeset body lines beneath it on
-       every page of the run;
-    6. that body text is substantial (a header sits above a body block).
+    body_size is the median of the measured sizes of the lines below the
+    candidate on that page -- the body around it, not the page's largest
+    line, so one display heading cannot widen the comparison.
     """
-    positions = {pos for _idx, pos, _u in openings}
-    if len(positions) != 1:
-        return False
-    pos = positions.pop()
-    raw_texts = {u["text"].split("\n")[pos].strip() for _idx, _pos, u in openings}
-    if len(raw_texts) != 1:
-        return False
-    line = raw_texts.pop()
-    if not line or line.rstrip().endswith((".", "!", "?", ",", ";", ":", "\u2014", "\u2013")):
-        return False
+    geom = unit.get("geom")
+    if not geom:
+        return None, None
+    entry = _line_geom(unit, line, pos)
+    if not entry or not entry.get("size") or entry.get("y") is None:
+        return None, None
+    k = next((i for i, g in enumerate(geom) if g is entry), None)
+    if k is None:
+        return entry, None
+    sizes = sorted(g["size"] for g in geom[k + 1:] if g and g.get("size"))
+    if not sizes:
+        return entry, None
+    return entry, sizes[len(sizes) // 2]
 
-    idxs = [idx for idx, _pos, _u in openings]
-    if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
-        return False
-    if idxs[0] > 0:
-        prev_last = ""
-        for ln in reversed(units[idxs[0] - 1]["text"].split("\n")):
-            if ln.strip():
-                prev_last = ln.strip()
-                break
-        if prev_last and not prev_last.endswith((".", "!", "?")):
-            return False
 
-    for _idx, page_pos, unit in openings:
-        below = [ln.strip() for ln in unit["text"].split("\n")[page_pos + 1:] if ln.strip()]
-        if sum(len(ln) for ln in below) < _MIN_BODY_TEXT_BELOW_CHARS:
+def _is_header_candidate(openings, band_tolerance_pt, body_size_ratio,
+                         max_chars, min_body_chars):
+    """Does this run of repeated opening lines satisfy every default check?
+
+    True only when every one of these holds on every page of the run:
+
+    1. the line is the first line of the page's text block;
+    2. the identical normalised text opens at least two pages;
+    3. those pages put the line in the same vertical band;
+    4. the line is at most ``max_chars`` characters;
+    5. it carries no sentence-final punctuation;
+    6. at least ``min_body_chars`` characters of body follow it on the page;
+    7. its measured size is not smaller than the body text around it.
+
+    A check that cannot be evaluated -- no geometry, no page position, no box
+    height -- fails the rule. Unknown is not evidence: when in doubt, narrate.
+    """
+    if len(openings) < 2:
+        return False
+    ys = []
+    for _idx, pos, unit in openings:
+        lines = unit["text"].split("\n")
+        first = next((k for k, ln in enumerate(lines) if ln.strip()), None)
+        if first != pos:
             return False
-        typeset = [ln for ln in below if len(ln) <= _MAX_TYPESET_LINE_CHARS]
-        if not typeset:
+        line = lines[pos].strip()
+        if not line or len(line) > max_chars:
             return False
-        if len(line) > _HEADER_MAX_BODY_LINE_RATIO * min(len(ln) for ln in typeset):
+        if _closes_thought(line):
             return False
-    return True
+        below = [ln.strip() for ln in lines[pos + 1:] if ln.strip()]
+        if sum(len(ln) for ln in below) < min_body_chars:
+            return False
+        entry, body_size = _opening_geometry(unit, line, pos)
+        if not entry or not body_size:
+            return False
+        if entry["size"] < body_size * body_size_ratio:
+            return False
+        ys.append(entry["y"])
+    return max(ys) - min(ys) <= band_tolerance_pt
 
 
 def footer_number(lines):

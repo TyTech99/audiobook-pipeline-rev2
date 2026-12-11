@@ -564,10 +564,20 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
 
     # Build vocabulary and running headers from all units
     inline = vocabulary(units)
-    # title_case_min_units=2: a title-case running header opening only two pages
-    # (below running_header_min_pages) still gets stripped -- issue #175. The
-    # floor is decided on geometry when the units carry it (COS ask A32).
-    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words, title_case_min_units=2, header_top_band_pt=settings.header_top_band_pt, header_body_size_ratio=settings.header_body_size_ratio)
+    # Title-case header floor (#175, round 4): a short title-case line that
+    # opens fewer than running_header_min_pages pages is a header only when
+    # every default check passes; a check that cannot be evaluated keeps the
+    # line (unknown is not evidence).
+    running = pageparts.running_lines(
+        units,
+        min_units=settings.running_header_min_pages,
+        max_words=settings.running_header_max_words,
+        title_case_min_units=settings.title_case_min_pages,
+        header_band_tolerance_pt=settings.header_band_tolerance_pt,
+        header_body_size_ratio=settings.header_body_size_ratio,
+        header_max_chars=settings.header_max_chars,
+        header_min_body_chars=settings.header_min_body_chars,
+    )
 
     notes = []
     normalized_pages = []
