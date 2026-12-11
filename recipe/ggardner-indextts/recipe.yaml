@@ -79,7 +79,6 @@ tts:
     parallel_workers: 2  # chapters in flight; chunks serial inside each
 
 mastering:
-  config: "mastering-chain.yaml"
   target_rms_db: -18.0   # LUFS integrated (ACX: -23 to -18) — the code masters here
   max_peak_db: -3.0
   max_noise_floor_db: -60

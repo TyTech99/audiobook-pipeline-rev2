@@ -39,7 +39,7 @@ formats:
       closing_credits: "mp3/closing-credits.mp3"
       retail_sample:
         path: "mp3/retail-sample.mp3"
-        duration_seconds: 75   # ~1-5 min range, ACX requirement
+        duration_seconds: 60   # ~1-5 min range, ACX requirement; matches run.py RETAIL_SAMPLE_SECONDS
 
 output_layout:
   m4b: "m4b/audiobook.m4b"
