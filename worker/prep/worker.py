@@ -301,6 +301,11 @@ class PrepWorker:
         joined_repair_records: list[dict] = []
         engine_flagged_sites: list[dict] = []
         abbyy_summaries: list[dict] = []
+        # Package-contract declaration flags (#126): what the prep actually did.
+        # Both stay False for born-digital sources — that is the honest record,
+        # not a gap.
+        abbyy_used = False
+        ocr_used = False
         if input_format == "pdf":
             logger.info("Parsing PDF...")
             # Get LLM client for OCR cleanup if available
@@ -331,6 +336,7 @@ class PrepWorker:
                 end_page=end_page,
             )
             logger.info("Parsed %d pages", doc["total_pages"])
+            ocr_used = (doc.get("ocr_count") or 0) > 0
             self.check_cancelled(job_id)
             # Cleanup verify records flow into the package logs (#65).
             cleanup_records = [p["cleanup"] for p in doc["pages"] if p.get("cleanup")]
@@ -374,6 +380,9 @@ class PrepWorker:
                     # Containment (#79 lesson): ingestion failure must never
                     # fail the job — the run proceeds unannotated.
                     logger.warning("ABBYY XML ingestion skipped: %s", e)
+            # #126: the package declares that ABBYY annotations were used only
+            # when the fetch+parse actually yielded page data.
+            abbyy_used = abbyy_pages is not None
             # Extract metadata early (needed for normalization header detection)
             metadata = doc["metadata"]
             # Metadata extraction from the scanned title page (#85): embedded
@@ -636,7 +645,9 @@ class PrepWorker:
             "ocr-quality.json": json.dumps(package["ocr_quality_pages"]),
             "cover.jpg": package["cover"],
         }
-        if package["abbyy_quality"]:
+        if package["abbyy_quality"] or abbyy_used:
+            # A declared ABBYY run must ship its artifact: the contract requires
+            # abbyy-quality.json whenever validation.abbyy_used is true (#126).
             package_files["abbyy-quality.json"] = json.dumps(package["abbyy_quality"])
         # #126 D1: manifest.json is the package-contract manifest — artifact map,
         # checksums and validation records derived from the files actually written.
@@ -664,7 +675,13 @@ class PrepWorker:
                     "unattributed_changes": fidelity["unattributed_changes"],
                 },
             },
-            validation={"page_parity": True, "epub_valid": True, "script_valid": True},
+            validation={
+                "page_parity": True,
+                "epub_valid": True,
+                "script_valid": True,
+                "abbyy_used": abbyy_used,
+                "ocr_used": ocr_used,
+            },
         )
         package_files["manifest.json"] = json.dumps(manifest)
         package["manifest"] = manifest

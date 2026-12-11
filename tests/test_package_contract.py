@@ -652,7 +652,7 @@ class TestQualityProfileArtifactClasses:
         assert set(profile["required"]) == {
             "epub", "script", "page_ledger", "cover", "metadata", "llm_analysis",
         }
-        assert set(profile["conditional"]) == {"abbyy_quality", "ocr_quality", "cleanup_log"}
+        assert set(profile["conditional"]) == {"abbyy_quality", "ocr_quality"}
         assert set(profile["optional"]) == {"fidelity_report", "pronunciations"}
 
     def test_undeclared_conditions_do_not_require_conditional_artifacts(self):
@@ -668,7 +668,6 @@ class TestQualityProfileArtifactClasses:
         [
             ("abbyy_used", "abbyy_quality", "abbyy-quality.json"),
             ("ocr_used", "ocr_quality", "ocr-quality.json"),
-            ("cleanup_performed", "cleanup_log", "cleanup-log.json"),
         ],
     )
     def test_declared_condition_requires_its_artifact(self, flag, logical, filename):
@@ -680,6 +679,18 @@ class TestQualityProfileArtifactClasses:
 
         files, manifest = _add_artifact(files, manifest, logical, filename, "{}")
         assert _check(files, manifest) == []
+
+    def test_cleanup_log_is_never_conditionally_required(self):
+        # cleanup_performed was dropped from the conditional class (#126):
+        # normalize_pages runs on every PDF, so the flag carried no information.
+        # A package that never declares it, and an old package that still does,
+        # both stay admissible without cleanup-log.json.
+        files = make_package_files()
+        assert _check(files, make_manifest(files)) == []
+        stale = make_manifest(files, validation={"cleanup_performed": True})
+        violations = _check(files, stale)
+        assert "package_incomplete" not in _codes(violations)
+        assert not any("cleanup_log" in v.message for v in violations)
 
     def test_optional_artifacts_are_never_required(self):
         files = make_package_files()
