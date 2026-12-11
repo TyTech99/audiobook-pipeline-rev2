@@ -66,6 +66,40 @@ def _page_margin_and_char_px(sorted_lines: list[dict]) -> tuple[int | None, floa
     return margin, widths[len(widths) // 2]
 
 
+def _ocr_line_geom(sorted_lines: list[dict], dpi: int) -> list[dict] | None:
+    """Per-line geometry from the OCR word boxes (COS ask A33, #175).
+
+    Same shape as pdf_parser._page_line_geom: each entry is
+    ``{"x", "y", "size", "text"}`` — the line's left edge, top edge, the
+    largest word-box height on the line, and the line's text — converted from
+    pixels to points (``pt = px * 72 / dpi``) so the same y-band/size evidence
+    is available on OCR'd pages as on embedded-text pages. Returns ``None``
+    when no line carries usable boxes.
+    """
+    if not sorted_lines or dpi <= 0:
+        return None
+    scale = 72.0 / dpi
+    lines = []
+    for ln in sorted_lines:
+        ws = [w for w in ln["words"] if w.get("top") is not None and w.get("left") is not None]
+        if not ws:
+            continue
+        text = " ".join(w["text"] for w in ln["words"])
+        if not text.strip():
+            continue
+        heights = [w["height"] for w in ws if w.get("height")]
+        lines.append({
+            "x": min(w["left"] for w in ws) * scale,
+            "y": min(w["top"] for w in ws) * scale,
+            "size": (max(heights) * scale) if heights else 0.0,
+            "text": text,
+        })
+    if not lines:
+        return None
+    lines.sort(key=lambda ln: (ln["y"], ln["x"]))
+    return lines
+
+
 def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
     """Extract text from a single PyMuPDF page using Tesseract OCR.
 
@@ -85,6 +119,11 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
             - confidence: mean word confidence (0-100)
             - words: total word count
             - low_conf_words: count of words with confidence < 60
+            - geom: per-line geometry parallel to text.split("\n"):
+              [{"x", "y", "size", "text"}, ...] in points, or None when no
+              word box is usable (COS ask A33, #175). The parser attaches it
+              to the page so an OCR'd page gets the same font-size and
+              vertical-position evidence as an embedded-text page.
     """
     try:
         import pytesseract
@@ -120,6 +159,7 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
                 "top": data["top"][i],
                 "left": data["left"][i],
                 "width": data["width"][i],
+                "height": data["height"][i],
             })
 
         if not words:
@@ -128,6 +168,7 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
                 "confidence": 0.0,
                 "words": 0,
                 "low_conf_words": 0,
+                "geom": None,
             }
 
         # Scratch/tear marks read as pipes are not prose (#46)
@@ -138,6 +179,7 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
                 "confidence": round(sum(confidences) / len(confidences), 1) if confidences else 0.0,
                 "words": 0,
                 "low_conf_words": low_conf_count,
+                "geom": None,
             }
 
         # Group words by (block, par, line) — Tesseract's own line detection.
@@ -182,6 +224,10 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
             "confidence": round(mean_conf, 1),
             "words": len(words),
             "low_conf_words": low_conf_count,
+            # COS ask A33 (#175): geometry parallel to text.split("\n"), so an
+            # OCR'd page carries the same font-size / vertical-position
+            # evidence as an embedded-text page (pdf_parser._page_line_geom).
+            "geom": _ocr_line_geom(sorted_lines, dpi),
         }
     except Exception as e:
         logger.warning("OCR failed for page %d: %s", page.number + 1, e)
@@ -190,6 +236,7 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
             "confidence": 0.0,
             "words": 0,
             "low_conf_words": 0,
+            "geom": None,
         }
 
 

@@ -158,6 +158,13 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
 
             ocr_result = ocr.ocr_page(page, dpi=ocr_dpi, language=language)
             text = ocr_result["text"]
+            if text:
+                # COS ask A33 (#175): an OCR'd page carries no embedded text
+                # layer, so _page_line_geom has nothing to read. Its word boxes
+                # DO have position and size; ocr_page turns them into the same
+                # per-line geometry shape, so the header decision gets one
+                # code path for scanned and born-digital pages alike.
+                geom = ocr_result.get("geom")
 
             if text:
                 ocr_count += 1
@@ -270,7 +277,8 @@ def pages_to_units(pages: list[dict]) -> list[dict]:
       - pdf_page: 1-based page number
       - half: None (we don't split landscape pages yet)
       - text: the page text (layout preserved by PyMuPDF)
-      - geom: None (no line geometry from PyMuPDF text extraction)
+      - geom: the page's per-line geometry when the parser has it (embedded
+        text layer or OCR word boxes), else None
       - normalized: {}
 
     The old structure.py and pageparts.py work with units. They use
@@ -283,7 +291,7 @@ def pages_to_units(pages: list[dict]) -> list[dict]:
             "pdf_page": p["page"],
             "half": None,
             "text": p["text"],
-            "geom": None,
+            "geom": p.get("geom"),
             "normalized": {},
         })
     return units

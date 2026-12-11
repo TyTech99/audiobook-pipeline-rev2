@@ -2282,7 +2282,8 @@ def test_geometry_body_block_refrain_survives():
         if n in (6, 7):
             pages.append(_geom_unit(n, [
                 _geom_line(refrain, 72, 300, 11),    # body block, body size
-                _geom_line("and the long road north." if n == 6 else "and the cold at dawn.",
+                _geom_line("and the long road north carried every promise away" if n == 6
+                           else "and the cold came down from the hills at dawn",
                            72, 316, 11),
             ]))
         else:
@@ -2425,3 +2426,285 @@ def test_parser_carries_line_geometry(tmp_path):
     body_geom = [g for g in geom if g and "campaign" in (g.get("text") or "")]
     assert body_geom, f"body line geometry missing; geom: {geom}"
     assert body_geom[0]["size"] >= 10, f"body size should be 11pt; got {body_geom[0]['size']}"
+
+
+# --- Issue #175: OCR word-box geometry (COS ask A33) ---
+#
+# The cert at a6a4ac3: pdf_parser set `geom = _page_line_geom(page) if text
+# else None`, so a page whose text came from OCR carried no geometry and took
+# the text-shape fallback, which still deleted two real shapes: a body-block
+# refrain ("I remember the river") opening pages 6-7 and an in-chapter section
+# title ("The Storm") opening pages 7-8.
+#
+# OCR word boxes do carry position and size, so the fix is one code path:
+# ocr_page turns Tesseract's word boxes into the same per-line geometry that
+# _page_line_geom builds from an embedded text layer (pixels -> points at
+# 72/dpi), parse_pdf attaches it to the page, and normalize_pages decides the
+# two-page title-case floor on geometry for scanned and born-digital pages
+# alike. The no-geometry fallback refuses thin evidence.
+
+
+def _ocr_unit(n, lines):
+    """A page dict as parse_pdf builds it for an OCR'd page: text and geom come
+    from the same ordered lines, and the geom entries carry their text (the
+    shape ocr_page returns after converting word boxes to points)."""
+    text = "".join(ln["text"] + "\n" for ln in lines)
+    geom = [{"x": ln["x"], "y": ln["y"], "size": ln["size"], "text": ln["text"]}
+            for ln in lines]
+    return {"page": n, "text": text, "images": 0, "geom": geom}
+
+
+_OCR_BODY = ("The campaign opened in the spring of nineteen forty, and the column "
+             "moved north along the river road before dawn.")
+
+
+def test_ocr_page_returns_line_geometry():
+    """ocr_page must return per-line geometry from the OCR word boxes: x/y in
+    points (72/dpi), size in points from the word-box height, and the line's
+    text, parallel to text.split("\n"). Without it an OCR'd page carries no
+    geometry and the header decision falls to the text-shape fallback."""
+    import fitz
+
+    from worker.prep.ocr import ocr_page
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 40), "The Complete Text", fontsize=8, fontname="helv")
+    page.insert_text((72, 100), "The campaign opened in the spring of nineteen forty,", fontsize=11,
+                     fontname="helv")
+    pix = page.get_pixmap(dpi=300)
+    doc.close()
+
+    # The same rendering as an image-only page: no text layer to fall back on.
+    doc2 = fitz.open()
+    p2 = doc2.new_page(width=612, height=792)
+    p2.insert_image(p2.rect, stream=pix.tobytes("png"))
+    assert not p2.get_text("text").strip(), "fixture page must have no text layer"
+
+    result = ocr_page(p2, dpi=300)
+    doc2.close()
+
+    geom = result.get("geom")
+    assert geom, f"ocr_page must return per-line geometry; keys: {sorted(result.keys())}"
+    text_lines = [ln for ln in result["text"].split("\n")]
+    assert len(geom) == len(text_lines), (
+        f"geometry must be parallel to the text lines; {len(geom)} geom vs {len(text_lines)} lines"
+    )
+    for g, line in zip(geom, text_lines):
+        assert {"x", "y", "size", "text"} <= set(g), f"geom entry must carry x/y/size/text; got {g}"
+        assert g["text"] == line.strip(), f"geom text must be the line's text; {g['text']!r} vs {line!r}"
+        # Points, not pixels: a 612pt-wide page at 300dpi renders 2550px wide.
+        assert 0 <= g["x"] < 612 and 0 <= g["y"] < 792, f"geom must be in points; got {g}"
+        assert 0 < g["size"] < 72, f"size must be a plausible pt height; got {g}"
+
+    header = geom[0]
+    body = geom[1]
+    assert "Complete Text" in header["text"], f"first line must be the header; geom: {geom}"
+    assert header["size"] < body["size"], (
+        f"an 8pt header must come out smaller than an 11pt body line; {header['size']} vs {body['size']}"
+    )
+    assert header["y"] < 90 and body["y"] > 90, (
+        f"header must sit in the top band and the body below it; y: {header['y']} / {body['y']}"
+    )
+
+
+def test_parse_pdf_attaches_ocr_geometry(monkeypatch):
+    """parse_pdf must attach the OCR result's geometry to the page dict: a
+    scanned page has no embedded geometry, so without this the two-page
+    title-case floor still falls to the text-shape fallback."""
+    from worker.prep import ocr as ocr_mod
+    from worker.prep import ocr_cleanup
+
+    ocr_geom = [
+        {"x": 72.0, "y": 40.0, "size": 8.0, "text": "The Complete Text"},
+        {"x": 72.0, "y": 100.0, "size": 11.0, "text": "Scanned body text for the geometry path."},
+    ]
+
+    def fake_ocr_page(page, dpi=300, language="eng"):
+        return {
+            "text": "The Complete Text\nScanned body text for the geometry path.",
+            "confidence": 90.0,
+            "words": 8,
+            "low_conf_words": 0,
+            "geom": ocr_geom,
+        }
+
+    monkeypatch.setattr(ocr_mod, "ocr_page", fake_ocr_page)
+    monkeypatch.setattr(
+        ocr_cleanup,
+        "judge_ocr_quality",
+        lambda result, settings: {
+            "passed": True,
+            "confidence": 90.0,
+            "dict_share": 1.0,
+            "reasons": [],
+        },
+    )
+    doc = parse_pdf(_make_image_only_pdf(), use_ocr=True)
+    p1 = doc["pages"][0]
+    assert p1.get("geom") == ocr_geom, (
+        f"OCR'd page must carry the OCR line geometry; geom={p1.get('geom')!r}"
+    )
+
+
+def test_pages_to_units_carries_geometry():
+    """pages_to_units must pass the parser's geometry through (one code path):
+    chapter detection reads the same units as the header decision, and a unit
+    with geom=None would lose the page's geometry evidence."""
+    from worker.prep.pdf_parser import pages_to_units
+
+    geom = [{"x": 72, "y": 40, "size": 8, "text": "The Complete Text"}]
+    units = pages_to_units([{"page": 1, "text": "The Complete Text", "images": 0, "geom": geom}])
+    assert units[0]["geom"] == geom, f"unit must carry the page geometry; got {units[0]['geom']!r}"
+
+
+def test_ocr_geometry_body_block_refrain_survives():
+    """GATE-A through the OCR geometry path: the body-block refrain "I
+    remember the river" opening pages 6 and 7 sits in the body block at body
+    size, so the geometry says 'not a header' and it is narrated. The body
+    lines beneath are full measure, so the text-shape fallback would strip it
+    -- the geometry is what keeps it."""
+    from worker.prep.cleanup import normalize_pages
+
+    refrain = "I remember the river"
+    pages = []
+    for n in range(1, 9):
+        if n in (6, 7):
+            pages.append(_ocr_unit(n, [
+                _geom_line(refrain, 72, 300, 11),
+                _geom_line("and the long road north carried every promise away" if n == 6
+                           else "and the cold came down from the hills at dawn", 72, 316, 11),
+            ]))
+        else:
+            pages.append(_ocr_unit(n, [_geom_line(_OCR_BODY, 72, 100, 11)]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    for page in normalized:
+        if page["page"] in (6, 7):
+            assert refrain in page["text"], (
+                f"body-block refrain deleted on OCR page {page['page']}: {page['text']!r}; "
+                f"notes: {[n for n in notes if n[0] == 'header-removed']}"
+            )
+
+
+def test_ocr_geometry_section_title_survives():
+    """GATE-B through the OCR geometry path: the section title "The Storm"
+    opens pages 7 and 8 in the body block at body size, so the geometry keeps
+    it. The text-shape fallback would strip it (short line, body below,
+    sentence boundary before), so the geometry is load-bearing."""
+    from worker.prep.cleanup import normalize_pages
+
+    section = "The Storm"
+    pages = []
+    for n in range(1, 10):
+        if n in (7, 8):
+            pages.append(_ocr_unit(n, [
+                _geom_line(section, 72, 150, 11),
+                _geom_line(_OCR_BODY, 72, 200, 11),
+            ]))
+        else:
+            pages.append(_ocr_unit(n, [_geom_line(_OCR_BODY, 72, 100, 11)]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    for page in normalized:
+        if page["page"] in (7, 8):
+            assert section in page["text"], (
+                f"section title deleted on OCR page {page['page']}: {page['text']!r}; "
+                f"notes: {[n for n in notes if n[0] == 'header-removed']}"
+            )
+
+
+def test_ocr_geometry_top_band_header_strips():
+    """A genuine running header on OCR'd pages still strips: top band, 8pt
+    against an 11pt body. The feature is not turned off to make prose pass."""
+    from worker.prep.cleanup import normalize_pages
+
+    header = "The Complete Text"
+    pages = []
+    for n in range(1, 6):
+        if n in (2, 3):
+            pages.append(_ocr_unit(n, [
+                _geom_line(header, 72, 40, 8),
+                _geom_line(_OCR_BODY, 72, 100, 11),
+                _geom_line("The column reached the river on the third day.", 72, 118, 11),
+            ]))
+        else:
+            pages.append(_ocr_unit(n, [
+                _geom_line(_OCR_BODY, 72, 100, 11),
+                _geom_line("The column reached the river on the third day.", 72, 118, 11),
+            ]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    assert any(note[0] == "header-removed" for note in notes), (
+        f"top-band OCR header must strip; notes: {notes}"
+    )
+    for page in normalized:
+        assert header not in page["text"], (
+            f"header leaked into OCR page {page['page']}: {page['text']!r}"
+        )
+
+
+def test_no_geometry_body_block_refrain_survives():
+    """The cert's GATE-A fixture without geometry (a plain page dict, the old
+    page-record shape). The refrain is not materially shorter than the body
+    line beneath it, so the text-shape fallback refuses to strip it."""
+    from worker.prep.cleanup import normalize_pages
+
+    refrain = "I remember the river"
+    body = _OCR_BODY
+    pages = [{"page": n, "text": body, "images": 0} for n in range(1, 6)]
+    pages.append({"page": 6, "text": refrain + "\nand the long road north.", "images": 0})
+    pages.append({"page": 7, "text": refrain + "\nand the cold at dawn.", "images": 0})
+    pages.append({"page": 8, "text": body, "images": 0})
+
+    normalized, _notes = normalize_pages(pages, title="Unfinished Victory")
+    for page in normalized:
+        if page["page"] in (6, 7):
+            assert refrain in page["text"], (
+                f"refrain deleted without geometry on page {page['page']}: {page['text']!r}"
+            )
+
+
+def test_no_geometry_section_title_survives():
+    """The cert's GATE-B fixture without geometry. The only line beneath the
+    section title is a merged/synthetic line far longer than a typeset body
+    line, so there is no typographic body measure to compare against and the
+    fallback refuses to strip: a stray header is recoverable, deleted prose
+    is not."""
+    from worker.prep.cleanup import normalize_pages
+
+    section = "The Storm"
+    body = ("Page {n}. The campaign opened in the spring of nineteen forty, and the "
+            "column moved north along the river road before dawn.")
+    pages = [{"page": n, "text": body.format(n=n), "images": 0} for n in range(1, 7)]
+    pages.append({"page": 7, "text": section + "\n" + body.format(n=7), "images": 0})
+    pages.append({"page": 8, "text": section + "\n" + body.format(n=8), "images": 0})
+    pages.append({"page": 9, "text": body.format(n=9), "images": 0})
+
+    normalized, _notes = normalize_pages(pages, title="Unfinished Victory")
+    for page in normalized:
+        if page["page"] in (7, 8):
+            assert section in page["text"], (
+                f"section title deleted without geometry on page {page['page']}: {page['text']!r}"
+            )
+
+
+def test_line_geom_refuses_index_match_when_geom_has_text():
+    """_line_geom must not pair a line with another line's geometry by index
+    when the geom entries carry text: after an OCR cleanup changed the line
+    count, an index match could give a body line the header's top-band 8pt
+    geometry and strip prose."""
+    from worker.prep.pageparts import _line_geom
+
+    unit = {
+        "text": "The Complete Text\nThe campaign opened in the spring of nineteen forty.\n",
+        "geom": [{"x": 72, "y": 40, "size": 8, "text": "The Complete Text"}],
+    }
+    assert _line_geom(unit, "The Complete Text", 0)["size"] == 8
+    assert _line_geom(unit, "The campaign opened in the spring of nineteen forty.", 1) is None, (
+        "a line with no geometry match must get None, not the header's geometry"
+    )
+    # Without text in the geom entries the index fallback still applies
+    # (hand-built fixtures, other producers).
+    unit_no_text = {"text": "a\nb\n", "geom": [{"x": 72, "y": 40, "size": 8}]}
+    assert _line_geom(unit_no_text, "b", 0)["y"] == 40

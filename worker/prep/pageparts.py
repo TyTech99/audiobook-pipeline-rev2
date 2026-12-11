@@ -112,8 +112,12 @@ def _line_geom(unit, line_text, line_index=0):
 
     Matching order: the geom list is not positionally parallel to
     text.split('\\n') (the parser sorts it by y), so first try to match on
-    text content; when the geom entries carry no text (hand-built fixtures,
-    other producers), fall back to the line's index in the geom list."""
+    text content. Only when the geom entries carry no text at all (hand-built
+    fixtures, other producers) fall back to the line's index in the geom list:
+    an index match against entries that DO carry text could pair a body line
+    with a header's geometry after an OCR cleanup changed the line count, and
+    that would strip prose.
+    """
     geom = unit.get("geom")
     if not geom:
         return None
@@ -121,6 +125,8 @@ def _line_geom(unit, line_text, line_index=0):
     for g in geom:
         if g and norm(g.get("text", "")) == want:
             return g
+    if any(g and (g.get("text") or "").strip() for g in geom):
+        return None
     if 0 <= line_index < len(geom):
         return geom[line_index]
     return None
@@ -145,9 +151,11 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
     header_body_size_ratio x the largest line size on the page). This is independent of run adjacency and of
     the punctuation of the page before the run, so a real header is still caught when it skips a
     chapter-opening page or follows a front-matter page, while a refrain or section title sitting in the body
-    block at body size is kept. Units without geometry (the pdftotext path, plain page dicts) fall back to the
-    text-shape evidence: a consecutive run, the unit before the run ends at a sentence boundary, and text
-    below the line."""
+    block at body size is kept. Units without geometry (the pdftotext path, plain page dicts, page records
+    written before the parser carried it) fall back to the text-shape evidence in
+    _text_only_header_evidence: a consecutive run at the same line position, the unit before the run ending
+    at a sentence boundary, a line that does not close a thought, materially shorter than the typeset body
+    lines beneath it, and substantial body text below. Any missing sign means the line is narrated."""
     seen = {}
     for idx, u in enumerate(units):
         lines = u["text"].split("\n")
@@ -158,19 +166,13 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
                 key_text = re.sub(r"\s+" + _ROMAN_NUM + r"\s*$", "", key_text, flags=re.IGNORECASE)
                 k = norm(key_text)
                 if len(k) >= 4 and len(ln.split()) <= max_words:
-                    entry = seen.setdefault(k, [0, ln.strip(), ln.rstrip().endswith((".", "!", "?")), []])
+                    entry = seen.setdefault(k, [0, ln.strip(), []])
                     entry[0] += 1
-                    entry[3].append((idx, pos, u))
+                    entry[2].append((idx, pos, u))
                 break
 
-    def _last_nonempty(unit):
-        for ln in reversed(unit["text"].split("\n")):
-            if ln.strip():
-                return ln
-        return ""
-
     out = []
-    for n, t, ends_sentence, openings in seen.values():
+    for n, t, openings in seen.values():
         if n >= min_units:
             out.append(t)
             continue
@@ -199,26 +201,81 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
             if geometric:
                 out.append(t)
             continue
-        # Text-shape fallback (pdftotext path, plain page dicts): consecutive
-        # run, sentence boundary before, text below.
-        if ends_sentence:
-            continue
-        idxs = [idx for idx, _pos, _u in openings]
-        if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
-            continue
-        if idxs[0] > 0:
-            prev_last = _last_nonempty(units[idxs[0] - 1])
-            if prev_last and not prev_last.rstrip().endswith((".", "!", "?")):
-                continue
-        substantial = False
-        for idx, pos, u in openings:
-            below = [ln for ln in u["text"].split("\n")[pos + 1:] if ln.strip()]
-            if below:
-                substantial = True
-        if not substantial:
-            continue
-        out.append(t)
+        # Text-shape fallback (pdftotext path, plain page dicts, page records
+        # written before the parser carried geometry): without geometry the
+        # evidence is thin -- in plain text a running header, a verse refrain
+        # and an in-chapter section title can read identically (COS ask A33,
+        # #175) -- so strip only when every independent sign agrees. When in
+        # doubt, narrate it: a stray header is recoverable, deleted prose is
+        # not.
+        if _text_only_header_evidence(units, openings):
+            out.append(t)
     return tuple(out)
+
+
+# A typeset body line is a line of a printed page (roughly 60-100
+# characters). A much longer "line" is a synthetic or merged line, not a
+# typeset one, and cannot be compared with a header typographically.
+_MAX_TYPESET_LINE_CHARS = 120
+# "Materially shorter": a running header is set well below body measure --
+# at most 70% of the shortest typeset body line beneath it.
+_HEADER_MAX_BODY_LINE_RATIO = 0.7
+# "Substantial text below": at least a short sentence's worth of body text,
+# so the line is not a page's only content.
+_MIN_BODY_TEXT_BELOW_CHARS = 20
+
+
+def _text_only_header_evidence(units, openings):
+    """Does the plain text alone justify stripping the repeated opening line
+    as a running header (COS ask A33, #175)?
+
+    True only when all of these hold; any missing sign means ``narrate``:
+
+    1. the line repeats verbatim at the same position (same line index) on
+       every page of the run — a header occupies the same place on the page;
+    2. the run is consecutive pages;
+    3. the page before the run ends at a sentence boundary, i.e. the line
+       interrupts the body rather than continuing a thought;
+    4. the line does not close a thought itself (no terminal ``. ! ?``) and
+       does not trail off (no ``, ; :`` or dash) — those are prose endings,
+       not headers;
+    5. it is materially shorter than the typeset body lines beneath it on
+       every page of the run;
+    6. that body text is substantial (a header sits above a body block).
+    """
+    positions = {pos for _idx, pos, _u in openings}
+    if len(positions) != 1:
+        return False
+    pos = positions.pop()
+    raw_texts = {u["text"].split("\n")[pos].strip() for _idx, _pos, u in openings}
+    if len(raw_texts) != 1:
+        return False
+    line = raw_texts.pop()
+    if not line or line.rstrip().endswith((".", "!", "?", ",", ";", ":", "\u2014", "\u2013")):
+        return False
+
+    idxs = [idx for idx, _pos, _u in openings]
+    if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+        return False
+    if idxs[0] > 0:
+        prev_last = ""
+        for ln in reversed(units[idxs[0] - 1]["text"].split("\n")):
+            if ln.strip():
+                prev_last = ln.strip()
+                break
+        if prev_last and not prev_last.endswith((".", "!", "?")):
+            return False
+
+    for _idx, page_pos, unit in openings:
+        below = [ln.strip() for ln in unit["text"].split("\n")[page_pos + 1:] if ln.strip()]
+        if sum(len(ln) for ln in below) < _MIN_BODY_TEXT_BELOW_CHARS:
+            return False
+        typeset = [ln for ln in below if len(ln) <= _MAX_TYPESET_LINE_CHARS]
+        if not typeset:
+            return False
+        if len(line) > _HEADER_MAX_BODY_LINE_RATIO * min(len(ln) for ln in typeset):
+            return False
+    return True
 
 
 def footer_number(lines):
