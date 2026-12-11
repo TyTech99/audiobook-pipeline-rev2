@@ -82,7 +82,6 @@ tts:
 
 mastering:
   config: "mastering-chain.yaml"
-  target_rms_db: -18.0    # LUFS integrated (ACX window -23.0 to -18.0 inclusive; -18 is the ceiling-normal choice)
   max_peak_db: -3.0
   max_noise_floor_db: -60
   room_tone_ms:
