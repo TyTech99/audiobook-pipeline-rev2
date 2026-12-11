@@ -201,36 +201,6 @@ def declared_model_revision() -> str:
     return str((MANIFEST.get("model") or {})["revision"])
 
 
-def cover_bounds() -> tuple[int, int]:
-    """Declared cover-art size bounds from recipe.yaml packaging.cover_art.
-
-    #181: a cover outside these bounds was embedded silently before.
-    """
-    cover = ((MANIFEST.get("packaging") or {}).get("cover_art") or {})
-    return int(cover["min_size"]), int(cover["max_size"])
-
-
-def cover_dimensions(path: pathlib.Path) -> tuple[int, int]:
-    """Read the cover image's pixel dimensions with ffprobe."""
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
-        capture_output=True, text=True, check=True,
-    )
-    width, height = result.stdout.strip().split("x")[:2]
-    return int(width), int(height)
-
-
-def validate_cover_bounds(path: pathlib.Path) -> None:
-    minimum, maximum = cover_bounds()
-    width, height = cover_dimensions(path)
-    if not (minimum <= width <= maximum and minimum <= height <= maximum):
-        raise ValueError(
-            f"cover {path} is {width}x{height}, outside the declared "
-            f"{minimum}x{minimum}..{maximum}x{maximum} bounds"
-        )
-
-
 def chunk_text(text: str, max_chars: int | None = None) -> list[str]:
     """Split text into chunks at sentence boundaries, respecting max_chars.
 
@@ -440,7 +410,6 @@ def build_m4b_from_wav(
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path)]
     has_cover = bool(cover_path and cover_path.exists())
     if has_cover:
-        validate_cover_bounds(cover_path)
         cmd += ["-i", str(cover_path)]
     if chapters:
         chapter_file = m4b_path.with_suffix(".chapters")

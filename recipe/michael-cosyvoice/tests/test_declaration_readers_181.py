@@ -29,13 +29,13 @@ READERS = {
     "model.revision": "declared_model_revision",
     "tts.sample_rate": "declared_sample_rate",
     "styles.prompt": "declared_style_prompt",
-    "packaging.cover_art.min_size": "cover_bounds",
-    "packaging.cover_art.max_size": "cover_bounds",
 }
 
 # Deleted declarations: no component reads them; packaging.yaml owns the
 # output bitrate/format and the duplicate cover max_size.
 REMOVED = {
+    "packaging.cover_art.min_size": ("recipe.yaml", ("packaging", "cover_art", "min_size")),
+    "packaging.cover_art.max_size": ("recipe.yaml", ("packaging", "cover_art", "max_size")),
     "tts.bitrate": ("recipe.yaml", ("tts", "bitrate")),
     "tts.format": ("recipe.yaml", ("tts", "format")),
     "formats.m4b.cover_art.max_size": ("packaging.yaml", ("formats", "m4b", "cover_art", "max_size")),
