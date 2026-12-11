@@ -31,7 +31,9 @@ __all__ = [
     "GateFailure",
     "IDENTITY_CLASSES",
     "MIN_CONTAINMENT_WORDS",
+    "MIN_WORDS",
     "MIN_WORDS_PER_SECOND",
+    "MIN_WORDS_WITHOUT_DURATION",
     "VERIFICATION_RULE",
     "NEEDLE_CLASSES",
     "Needle",
@@ -98,19 +100,28 @@ _STOPWORDS = frozenset(
 #: narrating them.
 MIN_NEEDLE_WORDS = 3
 
-#: Verification floor (#184 cert finding).  A transcript with NO words means
+#: Verification floors (#184 cert findings).  A transcript with NO words means
 #: nobody heard anything: whisper failed, the take is silent, or the audio is
-#: corrupt — and an unverified chapter must never read as clean.  The density
-#: floor catches the same failure with a few stray words: narration runs about
-#: 2.5-3 words per second, so 0.1 words/s is 25x below it — a dozen words in
-#: ten minutes trips it, a slow or pause-heavy chapter does not.
+#: corrupt — and an unverified chapter must never read as clean.
+#:
+#: With a known duration the density floor is the anchor: narration runs about
+#: 2.5-3 words per second, so 0.1 words/s is 25x below it.  Silence or a
+#: broken take fails, while a genuine short unit such as "The End." over three
+#: seconds (0.67 words/s) verifies; a flat word count would fail that real
+#: closing unit (cert regression).
+#:
+#: When the duration is unknown the density rule cannot run; words alone
+#: decide, and a one- or two-word result is not enough to call a unit heard,
+#: so at least MIN_WORDS_WITHOUT_DURATION words are required in that case.
 MIN_WORDS = 1
 MIN_WORDS_PER_SECOND = 0.1
+MIN_WORDS_WITHOUT_DURATION = 3
 VERIFICATION_RULE = (
     "a chapter is verified when whisper returned at least "
-    f"{MIN_WORDS} word and at least {MIN_WORDS_PER_SECOND} words per second "
-    "of the audio the gate heard; an empty transcript, or one too short for "
-    "its audio, fails the job as unverified"
+    f"{MIN_WORDS} word and either at least {MIN_WORDS_PER_SECOND} words per "
+    "second of the audio the gate heard, or — when the duration is unknown — "
+    f"at least {MIN_WORDS_WITHOUT_DURATION} words; an empty transcript, or "
+    "one too short for its audio, fails the job as unverified"
 )
 
 
@@ -147,6 +158,111 @@ class GateFailure(Exception):
 def words_of(text: str | None) -> list[str]:
     """Lowercase word cores of `text` — punctuation and case stripped."""
     return WORD_RE.findall((text or "").lower())
+
+
+#: Contractions are a single token to WORD_RE, so the five-word system prompt
+#: "You are a helpful assistant" never matched a transcript that wrote it
+#: "You're a helpful assistant" (four tokens) — the most common phrasing of
+#: the leak this gate exists to catch (#184 adversarial review).  Expanding
+#: both sides before tokenising makes the two forms produce the same words.
+#: Only apostrophe contractions below are rewritten; noun possessives and
+#: names ("Arthur's", "O'Brien") stay exactly as WORD_RE saw them, and
+#: identity-class needles are left unexpanded in `judge` so a book that says
+#: its own title behaves as it always has.
+_CONTRACTIONS: dict[str, str] = {
+    # be / have / will / would / am
+    "i'm": "i am",
+    "you're": "you are",
+    "we're": "we are",
+    "they're": "they are",
+    "who're": "who are",
+    "what're": "what are",
+    "there're": "there are",
+    "i've": "i have",
+    "you've": "you have",
+    "we've": "we have",
+    "they've": "they have",
+    "who've": "who have",
+    "could've": "could have",
+    "should've": "should have",
+    "would've": "would have",
+    "might've": "might have",
+    "must've": "must have",
+    "i'll": "i will",
+    "you'll": "you will",
+    "he'll": "he will",
+    "she'll": "she will",
+    "it'll": "it will",
+    "we'll": "we will",
+    "they'll": "they will",
+    "that'll": "that will",
+    "who'll": "who will",
+    "there'll": "there will",
+    "i'd": "i would",
+    "you'd": "you would",
+    "he'd": "he would",
+    "she'd": "she would",
+    "it'd": "it would",
+    "we'd": "we would",
+    "they'd": "they would",
+    "who'd": "who would",
+    # 's contractions (pronoun/demonstrative stems only — never possessives)
+    "it's": "it is",
+    "that's": "that is",
+    "what's": "what is",
+    "who's": "who is",
+    "he's": "he is",
+    "she's": "she is",
+    "there's": "there is",
+    "here's": "here is",
+    "where's": "where is",
+    "when's": "when is",
+    "why's": "why is",
+    "how's": "how is",
+    "let's": "let us",
+    # not-contractions
+    "don't": "do not",
+    "doesn't": "does not",
+    "didn't": "did not",
+    "isn't": "is not",
+    "aren't": "are not",
+    "wasn't": "was not",
+    "weren't": "were not",
+    "haven't": "have not",
+    "hasn't": "has not",
+    "hadn't": "had not",
+    "can't": "can not",
+    "couldn't": "could not",
+    "won't": "will not",
+    "wouldn't": "would not",
+    "shouldn't": "should not",
+    "mustn't": "must not",
+    "needn't": "need not",
+    "shan't": "shall not",
+    "mightn't": "might not",
+    "ain't": "is not",
+}
+
+_CONTRACTION_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(key) for key in sorted(_CONTRACTIONS, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_contractions(text: str | None) -> str:
+    """Rewrite common English contractions as separate words (#184).
+
+    Whisper hears "you're" where the prompt said "you are"; tokenising the
+    contraction as one word broke the five-word containment match.  Curly
+    apostrophes are folded to straight ones first.  Applied to the transcript
+    and to every non-identity needle in `judge`, so both sides agree.
+    """
+    if not text:
+        return text or ""
+    flat = text.replace("\u2019", "'").replace("\u2018", "'")
+    return _CONTRACTION_RE.sub(lambda m: _CONTRACTIONS[m.group(0).lower()], flat)
 
 
 def _clean(text: str | None) -> str:
@@ -264,7 +380,14 @@ def check_transcript(text: str | None, seconds_checked: float = 0.0) -> dict[str
     words_per_second = (words / seconds) if seconds > 0 else None
     if words < MIN_WORDS:
         status = "empty"
-    elif words_per_second is not None and words_per_second < MIN_WORDS_PER_SECOND:
+    elif words_per_second is not None:
+        # Duration known: density is the anchor.  A genuine short unit ("The
+        # End." over three seconds) verifies; silence or near-silence over
+        # its audio does not.
+        status = "verified" if words_per_second >= MIN_WORDS_PER_SECOND else "sparse"
+    elif words < MIN_WORDS_WITHOUT_DURATION:
+        # Duration unknown: density cannot be measured, so a one- or two-word
+        # result is not enough to call a unit heard.
         status = "sparse"
     else:
         status = "verified"
@@ -335,9 +458,20 @@ def judge(transcript: str, needles: Sequence[Needle]) -> dict[str, Any]:
     was heard, so a failure names what leaked rather than "something did".
     """
     transcript_words = words_of(transcript)
+    expanded_words = words_of(_expand_contractions(transcript))
     hits: list[dict[str, Any]] = []
     for needle in needles:
-        offset = match_offset(words_of(needle.text), transcript_words)
+        # Identity strings (title/author) are matched exactly as before, on
+        # the raw transcript: contraction expansion must never make a book
+        # that names itself look like a prompt leak.  Prompt prose is
+        # expanded on both sides so a transcribed "you're" matches the
+        # "you are" the engine was fed (#184).
+        if needle.klass in IDENTITY_CLASSES:
+            needle_words, haystack = words_of(needle.text), transcript_words
+        else:
+            needle_words = words_of(_expand_contractions(needle.text))
+            haystack = expanded_words
+        offset = match_offset(needle_words, haystack)
         if offset is None:
             continue
         hits.append(
@@ -345,7 +479,7 @@ def judge(transcript: str, needles: Sequence[Needle]) -> dict[str, Any]:
                 "phrase": needle.text,
                 "class": needle.klass,
                 "offset": offset,
-                "context": " ".join(transcript_words[max(0, offset - 5) : offset + 15]),
+                "context": " ".join(haystack[max(0, offset - 5) : offset + 15]),
             }
         )
 
@@ -473,6 +607,7 @@ def build_report_block(
             "rule": VERIFICATION_RULE,
             "min_words": MIN_WORDS,
             "min_words_per_second": MIN_WORDS_PER_SECOND,
+            "min_words_without_duration": MIN_WORDS_WITHOUT_DURATION,
         },
     }
     if chapters is None:
