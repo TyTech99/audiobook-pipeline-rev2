@@ -25,7 +25,11 @@ What the product consumes:
    (never persisted, never returned) and uses it at claim time to mint
    short-lived, per-object presigned URLs. Workers receive runtime-only URLs
    scoped to the job's assigned prefixes; the coordinator never proxies blob
-   traffic" (`coordinator/services/storage.py:3-6`).
+   traffic" (`coordinator/services/storage.py:3-6`). Presigned URLs there are
+   signed with SigV4 explicitly (`config=Config(signature_version="s3v4")` in
+   `_client`): botocore's default S3 signer in `us-east-1` presigns with the
+   legacy V2 query style, which S3-compatible stores reject with
+   `403 SignatureDoesNotMatch`.
 2. A **worker-side** storage seam addressed by `s3://bucket/key` URIs —
    `worker/common/storage_backend.py`. The `StorageBackend` ABC defines
    get/put/list/delete (`worker/common/storage_backend.py:32-52`);

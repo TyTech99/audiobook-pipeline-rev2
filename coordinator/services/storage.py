@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 
 import boto3
+from botocore.client import Config
 
 from coordinator.config import Settings
 from coordinator.errors import ApiError
@@ -93,12 +94,17 @@ def output_prefix(settings: Settings | None, job_type: str, job_id) -> str:
 
 
 def _client(settings: Settings):
+    # SigV4 explicitly: botocore's default S3 signer in us-east-1 presigns
+    # with the legacy V2 style (AWSAccessKeyId/Signature/Expires), which
+    # S3-compatible stores reject with 403 SignatureDoesNotMatch. Direct
+    # calls already negotiate V4; presigned URLs must say so too.
     return boto3.client(
         "s3",
         endpoint_url=settings.s3_endpoint,
         region_name=settings.s3_region,
         aws_access_key_id=settings.s3_access_key,
         aws_secret_access_key=settings.s3_secret_key,
+        config=Config(signature_version="s3v4"),
     )
 
 
