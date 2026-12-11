@@ -17,7 +17,7 @@ Docs source: `docs/data-models/voice-recipe.md` (field tables),
 | `tts.chunk_size` 300 | run.py MAX_CHARS_PER_TTS + chunk_text | ✅ |
 | `tts.overlap_ms` crossfade between chunks | run.py crossfade_join + declared_overlap_ms | ✅ 2026-11-22 (audible seams fixed) |
 | `tts.synthesis_mode` (this recipe's declaration) | run.py synthesis_mode() — zero_shot, canonical prompt shape | ✅ 2026-11-22 |
-| `mastering.target_rms_db` ACX -23..-18 | MASTER_TARGET_LUFS -18, measured in qc | ✅ (was -16, fixed #113) |
+| `mastering.target_rms_db` ACX -23..-18 | mastering-chain.yaml loudnorm I=-18, read by run.py mastering_filter, measured in qc | ✅ (both YAMLs were -16; fixed #181) |
 | `mastering.max_peak_db` / `max_noise_floor_db` | acx_verdict measured | ✅ |
 | `mastering.room_tone_ms` head/tail | run.py _room_tone_filter (1000/3000) | ✅ 2026-11-22 |
 | `packaging` m4b aac 96k, stik=2, ftyp M4B | build_m4b_from_wav + _patch_stik | ✅ |

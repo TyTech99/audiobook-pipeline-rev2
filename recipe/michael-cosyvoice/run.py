@@ -87,9 +87,48 @@ _declared_voice = str((MANIFEST.get("tts") or {}).get("voice") or "voices/Michae
 VOICE_PATH = RECIPE_DIR / _declared_voice
 VOICE_TRANSCRIPT_PATH = pathlib.Path(str(VOICE_PATH) + ".transcript.txt")
 
-# Mastering target: the documented ACX loudness range is -23..-18 LUFS
-# (voice-recipe.md); -18 is the ceiling-normal choice.
-MASTER_TARGET_LUFS = -18.0
+# Mastering chain: mastering-chain.yaml is the single declaration of the
+# mastering step (#181 slice 1) — the loudnorm params and resample rate
+# are read from it, never hardcoded. The ACX check below still uses the
+# documented -23..-18 range (a separate slice).
+def mastering_chain() -> dict[str, Any]:
+    """The recipe's mastering chain declaration (mastering-chain.yaml)."""
+    try:
+        return yaml.safe_load((RECIPE_DIR / "mastering-chain.yaml").read_text()) or {}
+    except Exception:
+        return {}
+
+
+def mastering_loudnorm_params() -> dict[str, Any]:
+    """The loudnorm stage's params from mastering-chain.yaml."""
+    chain = mastering_chain().get("chain") or []
+    loudnorm = next((s for s in chain if isinstance(s, dict) and s.get("filter") == "loudnorm"), None) or {}
+    return loudnorm.get("params") or {}
+
+
+def mastering_target_lufs() -> float:
+    try:
+        return float(mastering_loudnorm_params().get("I", -18.0))
+    except (TypeError, ValueError):
+        return -18.0
+
+
+def mastering_filter() -> str:
+    """Build the loudnorm+resample filter from mastering-chain.yaml."""
+    params = mastering_loudnorm_params()
+    i = params.get("I", -18.0)
+    tp = params.get("TP", -3.0)
+    lra = params.get("LRA", 11)
+    linear = params.get("linear", False)
+    chain = mastering_chain().get("chain") or []
+    resample = next((s for s in chain if isinstance(s, dict) and s.get("filter") == "aresample"), None) or {}
+    freq = (resample.get("params") or {}).get("frequency", PACK_SAMPLE_RATE)
+    af = f"loudnorm=I={i}:TP={tp}:LRA={lra}"
+    if linear:
+        af += ":linear=true"
+    af += f",aresample={freq}"
+    return af
+
 
 # CosyVoice 3 outputs 24 kHz mono; we master to 44.1 kHz for packaging.
 TTS_SAMPLE_RATE = 24000
@@ -514,14 +553,13 @@ def _room_tone_filter() -> str:
 
 
 def master_wav(input_path: pathlib.Path, output_path: pathlib.Path) -> None:
-    """Apply mastering chain: loudnorm + resample to 44.1k mono.
+    """Apply mastering chain: loudnorm + resample to the declared rate.
 
-    Target I=-18 LUFS: the documented ACX range is -23 to -18
-    (docs/data-models/voice-recipe.md mastering field table); -16 sat
-    above (louder than) the permitted ceiling. True peak -3 dB per ACX.
-    Room tone at chapter boundaries per the docs' room_tone_ms.
+    The loudnorm params and resample rate come from mastering-chain.yaml
+    (#181 slice 1) — never hardcoded. Room tone at chapter boundaries
+    per the docs' room_tone_ms.
     """
-    af = f"loudnorm=I={MASTER_TARGET_LUFS}:TP=-3:LRA=11,aresample={PACK_SAMPLE_RATE}"
+    af = mastering_filter()
     room_tone = _room_tone_filter()
     if room_tone:
         af += f",{room_tone}"
@@ -1712,7 +1750,7 @@ def main() -> int:
             "m4b_stik": 2,
             "mp3_bitrate": MP3_BITRATE,
             "sample_rate": PACK_SAMPLE_RATE,
-            "loudness_target": f"I={MASTER_TARGET_LUFS:g} LUFS (ACX -23..-18)",
+            "loudness_target": f"I={mastering_target_lufs():g} LUFS",
         },
         "engine": {
             "name": "cosyvoice3",
