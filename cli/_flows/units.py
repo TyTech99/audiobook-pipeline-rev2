@@ -134,6 +134,12 @@ def _node_unit(prefix: str) -> str:
         "-v /etc/audiobook/hardware.json:/etc/audiobook/hardware.json:ro "
         f"{SUPERVISOR_IMAGE}\n"
         "EnvironmentFile=/etc/audiobook/node.env\n"
+        # #192: an unexpected supervisor exit (coordinator outage past the
+        # retry window, crash, OOM kill) must not leave the node failed until
+        # a human notices. Restart=always with a 10s pause keeps the node
+        # coming back; the in-process retries handle the normal transient case.
+        "Restart=always\n"
+        "RestartSec=10\n"
         "\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
