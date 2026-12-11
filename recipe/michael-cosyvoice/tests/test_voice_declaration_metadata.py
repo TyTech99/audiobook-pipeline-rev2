@@ -7,6 +7,8 @@ with no mapping is a hard error, never a silent fallback name.
 """
 
 import copy
+import json
+import logging
 import pathlib
 import subprocess
 import sys
@@ -81,3 +83,46 @@ def test_no_second_reader_name_declaration():
         assert "Michael (CosyVoice 3)" not in text, (
             f"{name} still declares the old reader name — it can drift from tts.voices"
         )
+
+
+def test_main_rejects_unmapped_voice_before_any_synthesis(monkeypatch, tmp_path, caplog):
+    """A voice with no declared reader fails at startup, not at packaging.
+
+    Everything else is staged so a valid declaration would reach synthesis;
+    the unmapped declaration must stop main() before that point.
+    """
+    inp = tmp_path / "input"
+    inp.mkdir()
+    (inp / "script.json").write_text(json.dumps({
+        "title": "Test Book",
+        "author": "Test Author",
+        "language": "en",
+        "chapters": [
+            {"chapter": 1, "title": "Chapter One",
+             "segments": [{"id": "seg-001", "text": "Hello world."}]},
+        ],
+    }))
+    voice = tmp_path / "voice.wav"
+    voice.write_bytes(b"not-really-a-wav")
+    transcript = pathlib.Path(str(voice) + ".transcript.txt")
+    transcript.write_text("Hello world.")
+
+    monkeypatch.setattr(run, "INPUT_DIR", inp)
+    monkeypatch.setattr(run, "VOICE_PATH", voice)
+    monkeypatch.setattr(run, "VOICE_TRANSCRIPT_PATH", transcript)
+    monkeypatch.setattr(run, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(run, "MANIFEST", declared("voices/not-shipped.wav"))
+    monkeypatch.setattr(run, "get_device", lambda: "cuda")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.setenv("COSYVOICE_MODEL_DIR", str(tmp_path / "model"))
+
+    def no_synthesis(*args, **kwargs):
+        raise AssertionError("synthesis started before the voice declaration was validated")
+
+    monkeypatch.setattr(run, "synthesize_chains", no_synthesis)
+
+    with caplog.at_level(logging.ERROR, logger="recipe"):
+        assert run.main() == 1
+    assert "tts.voices" in caplog.text
+    assert "voices/not-shipped.wav" in caplog.text

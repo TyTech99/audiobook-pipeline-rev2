@@ -1565,19 +1565,32 @@ def annotation_record(
     llm_settings: dict[str, Any] | None,
     contract_configured: bool,
     chapters_to_annotate: list[Any],
+    checkpoint_count: int | None = None,
 ) -> dict[str, Any]:
     """Explicit annotation record for THIS run (#181 req 4).
 
     Every run produces one, including disabled annotation and resumes where
-    all chapters came from checkpoints. The state names which path was taken
-    so a resumed run never looks like a run that annotated nothing by accident.
+    all chapters came from checkpoints. The state is derived from observed
+    facts — produced cues and restored checkpoints — not from the branch
+    that happened to run: an unreachable LLM produces no annotations, and
+    zero checkpoints is not a resume. checkpoint_count=None means unknown
+    (standalone callers that did not load checkpoints).
     """
+    produced = any(
+        entry.get("cues") is not None
+        for entry in cues.values()
+    )
     if not llm_settings:
         state = "disabled:llm-unset"
     elif not contract_configured:
         state = "disabled:no-contract"
     elif not chapters_to_annotate:
-        state = "annotated:all-chapters-checkpointed"
+        state = (
+            "annotated:all-chapters-checkpointed"
+            if checkpoint_count != 0 else "no-annotations-produced"
+        )
+    elif not produced:
+        state = "no-annotations-produced"
     else:
         state = "annotated"
     return {
@@ -1600,10 +1613,14 @@ def write_annotation_record(
     llm_settings: dict[str, Any] | None,
     contract_configured: bool,
     chapters_to_annotate: list[Any],
+    checkpoint_count: int | None = None,
 ) -> None:
     """Write annotated-script.json unconditionally."""
     path.write_text(json.dumps(
-        annotation_record(engine, cues, llm_settings, contract_configured, chapters_to_annotate),
+        annotation_record(
+            engine, cues, llm_settings, contract_configured,
+            chapters_to_annotate, checkpoint_count,
+        ),
         indent=2,
     ))
 
@@ -1677,6 +1694,15 @@ def main() -> int:
     # the recipe and its absence is a packaging error, not a fallback.
     if synthesis_mode() == "zero_shot" and not VOICE_TRANSCRIPT_PATH.exists():
         log.error("Reference transcript %s does not exist", VOICE_TRANSCRIPT_PATH)
+        return 1
+
+    # #181 req 3: the declared voice must name a reader BEFORE any synthesis.
+    # A missing tts.voices entry is a declaration error, not a packaging-time
+    # surprise after the model has already synthesized credits and chapters.
+    try:
+        narrator_name()
+    except ValueError as exc:
+        log.error("Voice declaration error: %s", exc)
         return 1
 
     # GPU or fail (#103): synthesis never runs CPU-only. A missing CUDA
@@ -1841,6 +1867,7 @@ def main() -> int:
     write_annotation_record(
         annotated_path, contract.engine, annotation_cues,
         llm_settings, contract.configured, chapters_to_annotate,
+        len(existing_checkpoints),
     )
     log.info("Annotation record (%d segments) -> %s", len(annotation_cues), annotated_path)
 

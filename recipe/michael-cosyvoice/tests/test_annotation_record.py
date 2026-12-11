@@ -62,3 +62,25 @@ def test_main_writes_annotation_record_outside_annotation_branches():
         isinstance(stmt, ast.Expr) and calls[0] in ast.walk(stmt)
         for stmt in main.body
     ), "write_annotation_record must be called unconditionally in main"
+
+
+def test_unreachable_llm_does_not_produce_an_annotated_state():
+    """Cues that are all None are evidence of no annotations, not success."""
+    cues = {
+        "s1": {"cues": None, "state_after": None, "error": "ConnectionRefusedError: refused"},
+    }
+    record = run.annotation_record("cosyvoice3", cues, {"model": "m"}, True, ["ch1"])
+    assert record["state"] == "no-annotations-produced"
+
+    # A failed attempt may still carry state_after; that is not a produced cue.
+    cues["s1"]["state_after"] = "calm"
+    record = run.annotation_record("cosyvoice3", cues, {"model": "m"}, True, ["ch1"])
+    assert record["state"] == "no-annotations-produced"
+
+
+def test_no_checkpoints_does_not_produce_a_checkpointed_state():
+    """A no-segment job with zero checkpoints must not claim a resume."""
+    record = run.annotation_record(
+        "cosyvoice3", {}, {"model": "m"}, True, [], checkpoint_count=0,
+    )
+    assert record["state"] == "no-annotations-produced"
