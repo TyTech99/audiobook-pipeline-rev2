@@ -108,17 +108,54 @@ def _client(settings: Settings):
     )
 
 
+def submitted_input_scope(settings: Settings, input_url: str | None) -> tuple[str, bool] | None:
+    """The (key, is_prefix) a job's declared s3:// input names, or None.
+
+    A job is always allowed to READ the input the coordinator gave it: a prep
+    job names one submitted object, a convert job names the prep package
+    prefix (`packages/{prep_job_id}/`). Neither sits under the job's own
+    `{tree}/{job_id}/` prefixes, so the prefix rule alone would 403 at the
+    worker's very first GET — that was the failure on the s3:// input path.
+
+    A trailing "/" marks a whole-prefix read; otherwise the scope is one
+    exact object. A bucket other than the configured one is refused here
+    rather than signed: the coordinator can only sign for its own bucket, and
+    a mismatched `S3_BUCKET` must say so instead of surfacing later as a
+    confusing 404/403 from the store.
+    """
+    if not input_url or not isinstance(input_url, str) or not input_url.startswith("s3://"):
+        return None
+    bucket, _, key = input_url[len("s3://"):].partition("/")
+    if not bucket or not key:
+        return None
+    if bucket != settings.s3_bucket:
+        raise ApiError(
+            403,
+            "forbidden",
+            f"input_url names bucket '{bucket}', but the coordinator is configured for "
+            f"'{settings.s3_bucket}'",
+        )
+    return key, key.endswith("/")
+
+
 def presign_objects(
     settings: Settings,
     job_id: str,
     job_type: str,
     objects: list,
+    *,
+    input_url: str | None = None,
 ) -> dict:
     """Validate and mint presigned URLs for the given objects.
 
     `objects` is a list of PresignObjectIn-like dicts/models with keys:
     key, method ("get"|"put"), expires_in (optional), part_number (optional),
     upload_id (optional).
+
+    Writes stay inside the job's own output prefix. Reads are additionally
+    allowed for the job's declared `input_url` (see submitted_input_scope):
+    prep reads its submitted source, convert reads the prep package it was
+    admitted against. Anything else is the same 403 as before.
     """
     if not settings.s3_endpoint or not settings.s3_bucket:
         raise ApiError(503, "storage_disabled", "S3 is not configured")
@@ -137,7 +174,13 @@ def presign_objects(
 
         if method not in ("get", "put"):
             raise ApiError(400, "invalid_method", f"unsupported method '{method}'")
-        if not any(key.startswith(prefix) for prefix in prefixes):
+        allowed = any(key.startswith(prefix) for prefix in prefixes)
+        if not allowed and method == "get":
+            scope = submitted_input_scope(settings, input_url)
+            if scope is not None:
+                scope_key, is_prefix = scope
+                allowed = key.startswith(scope_key) if is_prefix else key == scope_key
+        if not allowed:
             raise ApiError(403, "forbidden", "key is outside this job's assigned prefixes")
         if expires_in is None:
             expires_in = settings.claim_lease_seconds
@@ -268,6 +311,53 @@ def list_objects(settings: Settings, prefix: str) -> list[dict]:
         }
         for item in response.get("Contents", [])
     ]
+
+
+def download_prefix(settings: Settings, prefix: str, dest_dir: str) -> str:
+    """Fetch every object under an s3:// prefix into dest_dir (coordinator-side).
+
+    Admission validates a prep package before a convert job may reference it,
+    and the package contract reads files from a directory. When the package
+    lives in the bucket (the normal path once prep writes s3://), the
+    coordinator materialises it with its service credential — the same
+    credential that already lists and presigns — instead of asking a worker's
+    disk for something it does not have.
+
+    Read-only; the target directory is caller-owned and temporary. Returns
+    dest_dir with a trailing "/" so it has the same shape as `_artifact_dir`.
+    """
+    if not settings.s3_endpoint or not settings.s3_bucket:
+        raise ApiError(503, "storage_disabled", "S3 is not configured")
+    if not settings.s3_access_key or not settings.s3_secret_key:
+        raise ApiError(503, "storage_disabled", "S3 credentials are not configured")
+    bucket, key_prefix = _s3_uri(prefix)
+    if bucket != settings.s3_bucket:
+        raise ApiError(403, "forbidden", "prefix is outside the configured bucket")
+    client = _client(settings)
+    root = Path(dest_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    token = None
+    while True:
+        kwargs = {"Bucket": bucket, "Prefix": key_prefix}
+        if token:
+            kwargs["ContinuationToken"] = token
+        response = client.list_objects_v2(**kwargs)
+        for item in response.get("Contents", []):
+            key = item["Key"]
+            relative = key[len(key_prefix):]
+            parts = [part for part in relative.split("/") if part]
+            if not parts or any(part in (".", "..") for part in parts):
+                continue
+            target = root.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            target.write_bytes(body)
+        if not response.get("IsTruncated"):
+            break
+        token = response.get("NextContinuationToken")
+        if not token:
+            break
+    return str(root).rstrip("/") + "/"
 
 
 def delete_prefix(settings: Settings, prefix: str) -> int:

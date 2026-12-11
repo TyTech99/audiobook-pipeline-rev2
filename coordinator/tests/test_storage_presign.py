@@ -10,6 +10,7 @@ coordinator suite) with S3 configured in the settings. boto3's
 generate_presigned_url is offline — no live MinIO is needed.
 """
 
+import json
 import os
 import uuid
 from uuid import uuid4
@@ -204,6 +205,179 @@ def test_presign_rejects_key_outside_job_prefixes(prep_claim):
         claim_token=prep_claim["claim"]["claim_token"],
     )
     assert response.status_code == 403, response.text
+
+
+# --- #124: the job's own declared input is readable ------------------------
+#
+# The prep_claim fixture submits a job whose input_url is
+# s3://test-bucket/submissions/x/source.pdf — outside the job's own
+# {submissions|packages}/{job_id}/ prefixes because the submitter cannot know
+# the job id before the coordinator mints it. The worker's first GET must
+# still be authorised: that 403 is what killed the deploy lane's s3:// input.
+
+
+def test_presign_get_of_the_submitted_s3_input_is_authorised(prep_claim):
+    client = prep_claim["client"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        prep_claim["job_id"],
+        [{"key": "submissions/x/source.pdf", "method": "get"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    urls = response.json()["urls"]
+    assert urls[0]["key"] == "submissions/x/source.pdf"
+    assert "submissions/x/source.pdf" in urls[0]["url"]
+
+
+def test_presign_input_scope_is_one_exact_object(prep_claim):
+    """Reading a sibling under the submitted input's tree is still forbidden."""
+    client = prep_claim["client"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        prep_claim["job_id"],
+        [{"key": "submissions/x/other.pdf", "method": "get"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_presign_input_scope_is_read_only(prep_claim):
+    """The input allowance never authorises a write."""
+    client = prep_claim["client"]
+    response = _presign(
+        client,
+        prep_claim["key"],
+        prep_claim["job_id"],
+        [{"key": "submissions/x/source.pdf", "method": "put"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_presign_rejects_an_input_url_in_another_bucket(s3_app, clean_db):
+    """A bucket mismatch names the two buckets instead of signing the wrong one."""
+    client = s3_app
+    node_id = "node-other-bucket"
+    invite = _invite(client, node_id)
+    key = invite["node_api_key"]
+    _register_node(client, node_id, key)
+    worker_id = str(uuid4())
+    _register_worker(client, node_id, key, "prep", worker_id)
+    job_id = _submit_prep_job(
+        client, input_url="s3://other-bucket/submissions/x/source.pdf"
+    )
+    claim = _claim(client, key, job_id, worker_id)
+
+    response = _presign(
+        client,
+        key,
+        job_id,
+        [{"key": "submissions/x/source.pdf", "method": "get"}],
+        claim_token=claim["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+    message = response.json()["error"]["message"]
+    assert "other-bucket" in message and "test-bucket" in message
+
+
+def test_presign_get_of_the_admitted_package_prefix_is_authorised(s3_app, clean_db):
+    """A convert job may read the prep package it was admitted against.
+
+    Its input_url is packages/{prep_job_id}/ — a different job's prefix — so
+    the convert job's own prefix list alone would 403 the TTS worker's first
+    manifest GET.
+    """
+    client = s3_app
+    prep_id = str(uuid4())
+    convert_id = str(uuid4())
+    prefix = f"packages/{prep_id}/"
+    pool = client.app.state.pool
+    with pool.connection() as conn:
+        for job_id, job_type, status in (
+            (prep_id, "prep", "prep_complete"),
+            (convert_id, "convert", "submitted"),
+        ):
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, type, status, input_format, input_url, package_url, metadata,
+                    prep, convert, progress, error, retry_count, created_at, updated_at
+                ) VALUES (
+                    %s, %s, %s, 'pdf', %s, %s, '{}'::jsonb,
+                    '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, NULL, 0, now(), now()
+                )
+                """,
+                (
+                    job_id,
+                    job_type,
+                    status,
+                    f"s3://test-bucket/{prefix}",
+                    f"s3://test-bucket/{prefix}",
+                ),
+            )
+        conn.commit()
+
+    node_id = "node-convert-input"
+    invite = _invite(client, node_id)
+    key = invite["node_api_key"]
+    response = client.post(
+        f"/api/v1/nodes/{node_id}/register",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "queues": ["prep", "convert"],
+            "hardware": {"cpu": 4, "ram_gb": 16, "gpu": {"model": "RTX 4090", "vram_gb": 24}},
+            "working_hours": HOURS,
+        },
+    )
+    assert response.status_code == 200, response.text
+    worker_id = str(uuid4())
+    _register_worker(client, node_id, key, "tts", worker_id)
+    claim = _claim(client, key, convert_id, worker_id)
+
+    response = _presign(
+        client,
+        key,
+        convert_id,
+        [{"key": f"packages/{prep_id}/manifest.json", "method": "get"}],
+        claim_token=claim["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    assert f"packages/{prep_id}/manifest.json" in response.json()["urls"][0]["url"]
+
+    # The same prefix is still not writable from the convert job.
+    response = _presign(
+        client,
+        key,
+        convert_id,
+        [{"key": f"packages/{prep_id}/manifest.json", "method": "put"}],
+        claim_token=claim["claim_token"],
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_emitted_queue_prefix_is_authorised_by_presign(prep_claim):
+    """End to end: the prefix the coordinator put on the queue is presignable."""
+    client = prep_claim["client"]
+    queued = [
+        json.loads(raw)
+        for raw in client.app.state.redis.lrange("prep:pending", 0, -1)
+    ]
+    message = next(m for m in queued if m["job_id"] == prep_claim["job_id"])
+    assert message["output_prefix"] == f"s3://test-bucket/packages/{prep_claim['job_id']}/"
+
+    key = message["output_prefix"][len("s3://test-bucket/"):] + "book.epub"
+    response = _presign(
+        client,
+        prep_claim["key"],
+        prep_claim["job_id"],
+        [{"key": key, "method": "put"}],
+        claim_token=prep_claim["claim"]["claim_token"],
+    )
+    assert response.status_code == 200, response.text
+    assert key in response.json()["urls"][0]["url"]
 
 
 def test_presign_rejects_audio_prefix_for_prep_job(prep_claim):

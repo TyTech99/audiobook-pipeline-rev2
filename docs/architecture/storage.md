@@ -84,8 +84,17 @@ are:
 
 The coordinator enforces containment on both ends:
 
-1. **Presign time**: a presign request for a key outside the job's allowed
-   prefixes is rejected 403 `forbidden` (`coordinator/services/storage.py:81-82`).
+1. **Presign time**: a write is allowed only inside the job's own output
+   prefix, and a read only inside that prefix or the input the coordinator
+   gave the job (`submitted_input_scope()` in
+   `coordinator/services/storage.py`). Prep's input is the one submitted
+   object named by `input_url`; convert's is the already-admitted
+   `packages/{prep_job_id}/` tree. Both sit outside the job's own
+   `{tree}/{job_id}/` prefixes — the submitter cannot know the job id before
+   the coordinator mints it — so the old prefix-only rule 403'd the worker's
+   first GET. Everything else is still 403 `forbidden`; a submitted
+   `input_url` whose bucket is not the configured bucket is refused with both
+   bucket names in the message instead of being signed against the wrong one.
 2. **Completion time**: an artifact URL must live under the job's own prefix —
    prep publishes `packages/{job_id}/`, convert publishes `audio/{job_id}/`;
    anything else is rejected `artifact_path_outside_prefix`
@@ -105,6 +114,17 @@ comes from the same table `allowed_prefixes()` uses, so the queue message
 cannot drift from the presign and completion containment rules. A job row
 that already carries an `s3://` URL keeps resolving through the same
 prefixes (`coordinator/services/jobs.py:54, 70-80`).
+
+The consumer side: workers take that `output_prefix` from the queue message
+through `worker.common.settings.job_output_prefix()` — the coordinator's
+choice of backend, not a path re-derived from the worker's own config. The
+prep worker publishes its bundle with presigned PUTs under an `s3://` prefix
+and reports the `s3://` package URL at completion; the convert worker then
+downloads that package by prefix. Admission materialises an `s3://` package
+into a temporary directory with the service credential and runs the existing
+package contract, because the coordinator no longer shares a disk with the
+worker that produced the bundle.
+
 
 ## Resume checkpoints under the job prefix (#196)
 

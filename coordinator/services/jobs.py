@@ -294,7 +294,7 @@ def submit_job(
             raise ApiError(400, "invalid_request", "convert jobs require prep_job_id")
         from . import admission  # lazy: admission imports _artifact_dir from this module
 
-        package_url = admission.admit_package(conn, prep_job_id)
+        package_url = admission.admit_package(conn, prep_job_id, settings)
         input_url = package_url
         input_format = None
     else:
