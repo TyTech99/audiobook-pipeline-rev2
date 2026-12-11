@@ -89,12 +89,17 @@ def header_zone(lines, title, extra_titles=(), similarity_threshold=0.9):
     return None
 
 
-def running_lines(units, min_units=3, max_words=12):
+def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
     """Lines that open at least `min_units` pages: running headers that are neither upper case nor numbered
     (for example the full book title in mixed case, which may differ from the title the book is filed under).
     Only the first non-empty line of each unit counts, and only if it is short. Returned as texts for header_zone.
     Leading and trailing roman numerals are stripped before comparison so that 'XI UNFINISHED VICTORY' and
-    'XII UNFINISHED VICTORY' (and 'HISTORIAN'S TESTAMENT XI' / 'XII') are recognized as the same running header."""
+    'XII UNFINISHED VICTORY' (and 'HISTORIAN'S TESTAMENT XI' / 'XII') are recognized as the same running header.
+
+    title_case_min_units: an optional lower floor for header-shaped lines -- short lines without terminal
+    sentence punctuation. Issue #175: a title-case running header on fewer than `min_units` pages (a 20-page
+    excerpt where the header opens only 2 pages) escaped both header_zone() and this repeat rule and was
+    narrated as body text; such lines opening at least `title_case_min_units` units are returned too."""
     seen = {}
     for u in units:
         for ln in u["text"].split("\n"):
@@ -104,9 +109,13 @@ def running_lines(units, min_units=3, max_words=12):
                 key_text = re.sub(r"\s+" + _ROMAN_NUM + r"\s*$", "", key_text, flags=re.IGNORECASE)
                 k = norm(key_text)
                 if len(k) >= 4 and len(ln.split()) <= max_words:
-                    seen.setdefault(k, [0, ln.strip()])[0] += 1
+                    seen.setdefault(k, [0, ln.strip(), ln.rstrip().endswith((".", "!", "?"))])[0] += 1
                 break
-    return tuple(t for n, t in seen.values() if n >= min_units)
+    out = []
+    for n, t, ends_sentence in seen.values():
+        if n >= min_units or (title_case_min_units is not None and n >= title_case_min_units and not ends_sentence):
+            out.append(t)
+    return tuple(out)
 
 
 def footer_number(lines):

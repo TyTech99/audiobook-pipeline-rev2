@@ -560,7 +560,9 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
 
     # Build vocabulary and running headers from all units
     inline = vocabulary(units)
-    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words)
+    # title_case_min_units=2: a title-case running header opening only two pages
+    # (below running_header_min_pages) still gets stripped -- issue #175.
+    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words, title_case_min_units=2)
 
     notes = []
     normalized_pages = []

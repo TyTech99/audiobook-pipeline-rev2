@@ -2105,3 +2105,44 @@ def test_prep_manifest_abbyy_used_true_on_successful_fetch(tmp_path, monkeypatch
     )
     assert package["manifest"]["validation"]["abbyy_used"] is True
     assert (out / "abbyy-quality.json").exists()
+
+
+def test_title_case_running_header_never_becomes_script_segment():
+    """Issue #175: a title-case running header that appears on fewer pages
+    than running_header_min_pages escaped both header_zone() (which only
+    strips uppercase zones or title matches) and the repeated-line rule,
+    and was narrated as chapter body text. Such a header must never become
+    a script segment."""
+    from worker.prep.cleanup import normalize_pages
+
+    header = "The Complete Text"
+    body = "Page {n}. The campaign opened in the spring of nineteen forty."
+    pages = []
+    for n in range(1, 6):
+        text = body.format(n=n)
+        if n in (2, 3):  # header on only two pages: below the 3-page rule
+            text = header + "\n" + text
+        pages.append({"page": n, "text": text, "images": 0})
+
+    normalized, _notes = normalize_pages(pages, title="Unfinished Victory")
+
+    chapters = [
+        {
+            "number": 1,
+            "title": "The Campaign",
+            "section": "chapter-1",
+            "start_page": 1,
+            "end_page": 5,
+            "pages": [1, 2, 3, 4, 5],
+        },
+    ]
+    script = build_narrator_script(
+        "job-175", "pdf", "book.pdf", "Unfinished Victory", "Arthur Bryant",
+        "en", normalized, chapters,
+    )
+    segments = [seg for ch in script["chapters"] for seg in ch["segments"]]
+    assert segments, "fixture must produce at least one segment"
+    for seg in segments:
+        assert header not in seg["text"], (
+            f"running header leaked into segment {seg['id']}: {seg['text']!r}"
+        )
