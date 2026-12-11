@@ -547,22 +547,27 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
 
     set_language("eng")
 
-    # Convert pages to units (the old pipeline's format)
+    # Convert pages to units (the old pipeline's format).
+    # geom carries the parser's per-line geometry (pdf_parser._page_line_geom:
+    # [{"x", "y", "size", "text"}, ...]) so header decisions can use font size
+    # and vertical position (COS ask A32 / issue #175). None on the pdftotext
+    # path, where header decisions fall back to text-shape evidence.
     units = []
     for p in pages:
         units.append({
             "pdf_page": p["page"],
             "half": None,
             "text": p["text"],
-            "geom": None,
+            "geom": p.get("geom"),
             "normalized": {},
         })
 
     # Build vocabulary and running headers from all units
     inline = vocabulary(units)
     # title_case_min_units=2: a title-case running header opening only two pages
-    # (below running_header_min_pages) still gets stripped -- issue #175.
-    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words, title_case_min_units=2)
+    # (below running_header_min_pages) still gets stripped -- issue #175. The
+    # floor is decided on geometry when the units carry it (COS ask A32).
+    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words, title_case_min_units=2, header_top_band_pt=settings.header_top_band_pt, header_body_size_ratio=settings.header_body_size_ratio)
 
     notes = []
     normalized_pages = []

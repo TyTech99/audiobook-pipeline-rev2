@@ -89,7 +89,45 @@ def header_zone(lines, title, extra_titles=(), similarity_threshold=0.9):
     return None
 
 
-def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
+def _body_size(unit):
+    """The page's body text size, or None when the unit carries no usable
+    geometry (COS ask A32, #175).
+
+    A running header is set SMALLER than the body text -- that is what makes it
+    a header. So the body size is the largest line size on the page: a chapter
+    title set larger than the body would over-report the body size, which only
+    makes the header test more conservative (a line must be clearly below the
+    largest size to count as a header). Ties go to the larger size."""
+    geom = unit.get("geom")
+    if not geom:
+        return None
+    sizes = [g["size"] for g in geom if g and g.get("size")]
+    if not sizes:
+        return None
+    return max(sizes)
+
+
+def _line_geom(unit, line_text, line_index=0):
+    """The geometry entry of one line of a unit, or None.
+
+    Matching order: the geom list is not positionally parallel to
+    text.split('\\n') (the parser sorts it by y), so first try to match on
+    text content; when the geom entries carry no text (hand-built fixtures,
+    other producers), fall back to the line's index in the geom list."""
+    geom = unit.get("geom")
+    if not geom:
+        return None
+    want = norm(line_text)
+    for g in geom:
+        if g and norm(g.get("text", "")) == want:
+            return g
+    if 0 <= line_index < len(geom):
+        return geom[line_index]
+    return None
+
+
+def running_lines(units, min_units=3, max_words=12, title_case_min_units=None,
+                  header_top_band_pt=90.0, header_body_size_ratio=0.9):
     """Lines that open at least `min_units` pages: running headers that are neither upper case nor numbered
     (for example the full book title in mixed case, which may differ from the title the book is filed under).
     Only the first non-empty line of each unit counts, and only if it is short. Returned as texts for header_zone.
@@ -99,11 +137,17 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
     title_case_min_units: an optional lower floor for header-shaped lines -- short lines without terminal
     sentence punctuation. Issue #175: a title-case running header on fewer than `min_units` pages (a 20-page
     excerpt where the header opens only 2 pages) escaped both header_zone() and this repeat rule and was
-    narrated as body text. The floor alone is not enough evidence, though: a two-page verse refrain or an
-    in-chapter section title also opens two pages. So the floor additionally requires header evidence --
-    the line opens a consecutive run of at least `title_case_min_units` units (same top-of-page position on
-    consecutive pages), the unit before the run ends at a sentence boundary (no body paragraph flows into
-    the line), and each opening unit carries substantial text below the line."""
+    narrated as body text. The floor alone is not enough evidence: a two-page verse refrain or an in-chapter
+    section title also opens two pages, and in plain text the two are identical (COS ask A32). So the floor is
+    decided on the page geometry the parser carries (unit['geom']). When the units that open the line carry
+    geometry, the line opens a header only when, on every one of them, the line sits in the top band of the
+    page (header_top_band_pt from the page top) at a size clearly below the page's body text (smaller than
+    header_body_size_ratio x the largest line size on the page). This is independent of run adjacency and of
+    the punctuation of the page before the run, so a real header is still caught when it skips a
+    chapter-opening page or follows a front-matter page, while a refrain or section title sitting in the body
+    block at body size is kept. Units without geometry (the pdftotext path, plain page dicts) fall back to the
+    text-shape evidence: a consecutive run, the unit before the run ends at a sentence boundary, and text
+    below the line."""
     seen = {}
     for idx, u in enumerate(units):
         lines = u["text"].split("\n")
@@ -130,11 +174,35 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
         if n >= min_units:
             out.append(t)
             continue
-        if title_case_min_units is None or n < title_case_min_units or ends_sentence:
+        if title_case_min_units is None or n < title_case_min_units:
             continue
-        # Header evidence for the lower floor (issue #175 / COS redirect):
-        # consecutive run of opening units, no body paragraph flowing in from
-        # the unit before the run, and substantial text below the line.
+        # Geometry evidence (COS ask A32): when every unit that opens the line
+        # carries geometry, the decision is made on the page geometry alone --
+        # a line is a header when it sits in the top band of the page at a size
+        # clearly below the body text. This is independent of run adjacency and
+        # of the punctuation of the page before the run, so a real running
+        # header is still caught when it skips a chapter-opening page (D2) or
+        # follows a front-matter page (D3), while a refrain or section title
+        # sitting in the body block at body size is kept (GATE-A/GATE-B).
+        if all(u.get("geom") for _idx, _pos, u in openings):
+            geometric = True
+            for idx, pos, u in openings:
+                line = u["text"].split("\n")[pos]
+                g = _line_geom(u, line, pos)
+                body = _body_size(u)
+                if not g or not g.get("size") or not body or g["size"] >= body * header_body_size_ratio:
+                    geometric = False
+                    break
+                if g["y"] > header_top_band_pt:
+                    geometric = False
+                    break
+            if geometric:
+                out.append(t)
+            continue
+        # Text-shape fallback (pdftotext path, plain page dicts): consecutive
+        # run, sentence boundary before, text below.
+        if ends_sentence:
+            continue
         idxs = [idx for idx, _pos, _u in openings]
         if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
             continue
@@ -147,8 +215,9 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
             below = [ln for ln in u["text"].split("\n")[pos + 1:] if ln.strip()]
             if below:
                 substantial = True
-        if substantial:
-            out.append(t)
+        if not substantial:
+            continue
+        out.append(t)
     return tuple(out)
 
 

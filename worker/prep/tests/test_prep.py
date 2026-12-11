@@ -2210,3 +2210,218 @@ def test_two_page_section_title_survives_as_segment():
         f"the two-page section title was deleted; it must survive as segments "
         f"(segments: {[seg['text'] for seg in segments]})"
     )
+
+
+# --- Issue #175 geometry-based header detection (COS ask A32) ---
+#
+# COS diagnosis: the text-shape evidence rule (pageparts.py:133-151) cannot
+# separate a running header from a verse refrain or section title because they
+# are identical in plain text. What separates them is font size and vertical
+# position, which the parser currently discards (pdf_parser.py:100 uses
+# get_text("text"); cleanup.py:549-558 builds units with geom=None).
+#
+# These tests carry per-line geometry (x, y, size) into normalize_pages and
+# verify the header decision is made on it: a line in a repeated top y-band
+# with a distinct (smaller) size is a header; a line in the body block at
+# body size is not.
+
+
+def _geom_line(text, x, y, size):
+    return {"text": text, "x": x, "y": y, "size": size}
+
+
+def _geom_unit(n, lines):
+    """A page dict with per-line geometry, in the shape normalize_pages will
+    consume: {'page', 'text', 'images', 'geom'} where geom is parallel to
+    text.split('\\n')."""
+    text = "".join(ln["text"] + "\n" for ln in lines)
+    geom = [{"x": ln["x"], "y": ln["y"], "size": ln["size"]} for ln in lines]
+    return {"page": n, "text": text, "images": 0, "geom": geom}
+
+
+BODY = ("The campaign opened in the spring of nineteen forty, and the column "
+        "moved north along the river road before dawn.")
+
+
+def test_geometry_top_band_header_strips_on_two_pages():
+    """A title-case line in the top y-band at a distinct (smaller) size is a
+    running header: it strips even on only two pages (the #175 shape)."""
+    from worker.prep.cleanup import normalize_pages
+
+    header = "The Complete Text"
+    pages = []
+    for n in range(1, 6):
+        if n in (2, 3):
+            pages.append(_geom_unit(n, [
+                _geom_line(header, 72, 40, 8),       # top band, 8pt
+                _geom_line(BODY, 72, 100, 11),       # body block, 11pt
+            ]))
+        else:
+            pages.append(_geom_unit(n, [
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    assert any(note[0] == "header-removed" for note in notes), (
+        f"top-band header must strip on two pages; notes: {notes}"
+    )
+    for page in normalized:
+        assert header not in page["text"], (
+            f"header leaked into page {page['page']}: {page['text']!r}"
+        )
+
+
+def test_geometry_body_block_refrain_survives():
+    """GATE-A shape with geometry: a verse refrain at body size in the body
+    block is NOT a header and survives on consecutive pages."""
+    from worker.prep.cleanup import normalize_pages
+
+    refrain = "I remember the river"
+    pages = []
+    for n in range(1, 9):
+        if n in (6, 7):
+            pages.append(_geom_unit(n, [
+                _geom_line(refrain, 72, 300, 11),    # body block, body size
+                _geom_line("and the long road north." if n == 6 else "and the cold at dawn.",
+                           72, 316, 11),
+            ]))
+        else:
+            pages.append(_geom_unit(n, [
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    for page in normalized:
+        if page["page"] in (6, 7):
+            assert refrain in page["text"], (
+                f"body-block refrain deleted on page {page['page']}: {page['text']!r}"
+            )
+
+
+def test_geometry_section_title_survives_with_header_stripping():
+    """GATE-B shape with geometry: the 'The Storm' section title at body size
+    survives while a top-band running header on the same pages strips."""
+    from worker.prep.cleanup import normalize_pages
+
+    section = "The Storm"
+    header = "The Complete Text"
+    pages = []
+    for n in range(1, 10):
+        if n in (7, 8):
+            pages.append(_geom_unit(n, [
+                _geom_line(header, 72, 40, 8),       # top band, 8pt -> strips
+                _geom_line(section, 72, 150, 11),    # body block, 11pt -> survives
+                _geom_line(BODY, 72, 200, 11),
+            ]))
+        else:
+            pages.append(_geom_unit(n, [
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    assert any(note[0] == "header-removed" for note in notes), (
+        f"top-band header must strip; notes: {notes}"
+    )
+    for page in normalized:
+        if page["page"] in (7, 8):
+            assert section in page["text"], (
+                f"section title deleted on page {page['page']}: {page['text']!r}"
+            )
+
+
+def test_geometry_header_non_consecutive_pages_strips():
+    """D2 shape with geometry (COS ask A32): a real running header on two pages
+    separated by a chapter-opening page is NOT a consecutive run, so the
+    text-shape evidence rule never fires -- but the page geometry still says
+    header (top band, smaller size), so it strips."""
+    from worker.prep.cleanup import normalize_pages
+
+    header = "The Complete Text"
+    pages = []
+    for n in range(1, 9):
+        if n in (5, 7):
+            pages.append(_geom_unit(n, [
+                _geom_line(header, 72, 40, 8),       # top band, 8pt -> strips
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+        elif n == 6:
+            pages.append(_geom_unit(n, [
+                _geom_line("Chapter Four", 72, 40, 8),
+                _geom_line("The Turning Point", 72, 60, 12),
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+        else:
+            pages.append(_geom_unit(n, [
+                _geom_line(BODY, 72, 100, 11),
+            ]))
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    assert any(note[0] == "header-removed" for note in notes), (
+        f"non-consecutive top-band header must strip; notes: {notes}"
+    )
+    for page in normalized:
+        assert header not in page["text"], (
+            f"header leaked into page {page['page']}: {page['text']!r}"
+        )
+
+
+def test_geometry_header_after_front_matter_strips():
+    """D3 shape with geometry (COS ask A32): a running header on pages 2-3
+    preceded by a front-matter page that does not end at a sentence boundary
+    fails the text-shape rule's 'preceding unit ends at a sentence boundary'
+    condition -- but the page geometry still says header, so it strips."""
+    from worker.prep.cleanup import normalize_pages
+
+    header = "The Complete Text"
+    pages = [
+        _geom_unit(1, [_geom_line("Unfinished Victory", 72, 400, 14)]),  # title page
+        _geom_unit(2, [
+            _geom_line(header, 72, 40, 8),       # top band, 8pt -> strips
+            _geom_line(BODY, 72, 100, 11),
+        ]),
+        _geom_unit(3, [
+            _geom_line(header, 72, 40, 8),
+            _geom_line(BODY, 72, 100, 11),
+        ]),
+        _geom_unit(4, [_geom_line(BODY, 72, 100, 11)]),
+        _geom_unit(5, [_geom_line(BODY, 72, 100, 11)]),
+    ]
+
+    normalized, notes = normalize_pages(pages, title="Unfinished Victory")
+    assert any(note[0] == "header-removed" for note in notes), (
+        f"header after front matter must strip; notes: {notes}"
+    )
+    for page in normalized:
+        assert header not in page["text"], (
+            f"header leaked into page {page['page']}: {page['text']!r}"
+        )
+
+
+def test_parser_carries_line_geometry(tmp_path):
+    """parse_pdf must attach per-line geometry (x, y, size) to each page so
+    normalize_pages can decide headers on font size and vertical position
+    (COS ask A32). get_text('text') alone cannot distinguish an 8pt top-band
+    header from an 11pt body line; get_text('dict') can."""
+    import fitz
+    from worker.prep.pdf_parser import parse_pdf
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 40), "The Complete Text", fontsize=8, fontname="helv")
+    page.insert_textbox(fitz.Rect(72, 100, 540, 400), BODY, fontsize=11, fontname="helv")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    result = parse_pdf(pdf_bytes, use_ocr=False)
+    p1 = result["pages"][0]
+    geom = p1.get("geom")
+    assert geom, f"parsed page must carry line geometry; keys: {sorted(p1.keys())}"
+    # The header line must be identifiable: small size, near the top
+    header_geom = [g for g in geom if g and "The Complete Text" in (g.get("text") or "")]
+    assert header_geom, f"header line geometry missing; geom: {geom}"
+    assert header_geom[0]["size"] < 10, f"header size should be 8pt; got {header_geom[0]['size']}"
+    assert header_geom[0]["y"] < 60, f"header should be near the top; y={header_geom[0]['y']}"
+    # Body lines must be at body size
+    body_geom = [g for g in geom if g and "campaign" in (g.get("text") or "")]
+    assert body_geom, f"body line geometry missing; geom: {geom}"
+    assert body_geom[0]["size"] >= 10, f"body size should be 11pt; got {body_geom[0]['size']}"

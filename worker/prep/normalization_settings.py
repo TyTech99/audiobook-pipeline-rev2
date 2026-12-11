@@ -43,6 +43,15 @@ class NormalizationSettings:
     # Title similarity threshold (0-1) for header detection. A header line
     # that matches the book title above this ratio is removed.
     header_title_similarity: float = 0.9
+    # Geometry-based title-case header floor (issue #175 / COS ask A32).
+    # A title-case line opening fewer than running_header_min_pages pages is
+    # a header only when the page geometry says so: the line sits in the top
+    # band of the page (header_top_band_pt from the page top) at a size clearly
+    # below the page's body text (smaller than header_body_size_ratio x body
+    # size). A verse refrain or section title sits in the body block at body
+    # size and is kept.
+    header_top_band_pt: float = 90.0
+    header_body_size_ratio: float = 0.9
 
     @classmethod
     def from_config(cls, config: dict) -> "NormalizationSettings":
@@ -57,6 +66,8 @@ class NormalizationSettings:
             running_header_min_pages=int(norm.get("running_header_min_pages", 3)),
             running_header_max_words=int(norm.get("running_header_max_words", 12)),
             header_title_similarity=float(norm.get("header_title_similarity", 0.9)),
+            header_top_band_pt=float(norm.get("header_top_band_pt", 90.0)),
+            header_body_size_ratio=float(norm.get("header_body_size_ratio", 0.9)),
         )
 
     def merge_job_overrides(self, overrides: dict) -> "NormalizationSettings":
