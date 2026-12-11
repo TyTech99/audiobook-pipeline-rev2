@@ -274,6 +274,40 @@ def test_prompt_leak_gate_invalidates_a_leaking_restored_checkpoint(monkeypatch,
     assert block["coverage"]["chapters_checked"] == block["coverage"]["chapters_total"] == 3
 
 
+def test_prompt_leak_gate_invalidates_an_unverified_restored_checkpoint(monkeypatch, tmp_path):
+    # #18: an unverifiable RESTORED checkpoint must be dropped and re-synthesized.
+    # The checkpoint outlives the attempt that wrote it (#196/#201), so a restored
+    # chapter that only fails the job bricks every retry: the same checkpoint is
+    # re-loaded and re-refused forever. "We could not look" is never "no leak",
+    # but it is also never "ship nothing" — the chapter must be treated like a
+    # failed take (drop the checkpoint, synthesize fresh), while a FRESH take that
+    # cannot be verified still fails the job (see
+    # test_prompt_leak_gate_fails_an_empty_transcript).
+    checkpoint_dir = tmp_path / "service" / "audio" / "job-184" / "checkpoint"
+    checkpoint_dir.mkdir(parents=True)
+    # A previous attempt checkpointed two chapters; chapter 2's take came back
+    # unverifiable (the transcriber returned no words for it).
+    _write_tone_wav(checkpoint_dir / "chapter-001.wav")
+    _write_tone_wav(checkpoint_dir / "chapter-002.wav")
+    monkeypatch.setenv("CHECKPOINT_DIR", str(checkpoint_dir))
+
+    output_dir, calls = _install(
+        monkeypatch,
+        tmp_path,
+        {"checkpoint/chapter-002.wav": "", "chapter-002.wav": CLEAN},
+    )
+
+    exit_code = run.main()
+
+    assert exit_code == 0
+    # The unverified checkpoint was dropped, so chapter 2 was re-synthesized.
+    assert "seg-002.wav" in calls
+    # ...and the verified chapter 1 checkpoint was still trusted.
+    assert "seg-001.wav" not in calls
+    block = _qc(output_dir)["prompt_leak_gate"]
+    assert block["verdict"] == "pass"
+
+
 def test_prompt_leak_gate_fails_a_garbled_credit_line(monkeypatch, tmp_path):
     output_dir, _ = _install(
         monkeypatch,
