@@ -18,6 +18,7 @@ What these pin:
 from __future__ import annotations
 
 from common.leak_gate import (
+    MIN_WORDS,
     MIN_WORDS_PER_SECOND,
     build_needles,
     build_report_block,
@@ -93,6 +94,47 @@ def test_dropped_word_in_the_system_prompt_still_matches():
     verdict = judge("You are helpful assistant. Then the story began.", _needles())
     assert verdict["leaked"] is True
     assert {h["class"] for h in verdict["hits"]} == {"system"}
+
+
+def test_contracted_system_prompt_leak_is_detected():
+    # The adversarial-review hole: whisper writes the leak the way a
+    # transcriber does — "You're a helpful assistant" — which tokenised to
+    # four words and slipped under the five-word containment match.  The most
+    # common phrasing of the leak must be the phrasing the matcher catches.
+    verdict = judge("You're a helpful assistant. Then the story began.", _needles())
+    assert verdict["leaked"] is True
+    assert {h["class"] for h in verdict["hits"]} == {"system"}
+
+
+def test_contracted_and_expanded_system_prompts_are_judged_alike():
+    # "You're" and "you are" must produce the same tokens on both sides: the
+    # contracted and expanded transcripts match the same needle at the same
+    # offset, rather than the ratio quietly falling below WINDOW_RATIO.
+    contracted = judge("You're a helpful assistant. Then the story began.", _needles())
+    expanded = judge("You are a helpful assistant. Then the story began.", _needles())
+    assert contracted["leaked"] is True
+    assert expanded["leaked"] is True
+    assert [(h["class"], h["offset"]) for h in contracted["hits"]] == [
+        (h["class"], h["offset"]) for h in expanded["hits"]
+    ]
+
+
+def test_contracted_ordinary_sentence_does_not_trip_the_gate():
+    # Negative control: expanding contractions must not turn ordinary
+    # contracted narration into a prompt leak.
+    verdict = judge("We're going to the store and it's not far from here.", _needles())
+    assert verdict["leaked"] is False
+
+
+def test_a_book_that_says_its_own_title_does_not_trip_the_sweep():
+    # Identity needles are exempt where the book legitimately says them (the
+    # retail sweep and the credits): a book naming itself is not a prompt
+    # leak, and the contraction fix must leave that behaviour unchanged.
+    verdict = judge(
+        "The story of Unfinished Victory, by Arthur Bryant, begins here.",
+        without_identity(_needles()),
+    )
+    assert verdict["leaked"] is False
 
 
 def test_a_single_shared_word_does_not_match():
@@ -229,5 +271,28 @@ def test_check_transcript_statuses():
     assert sparse["status"] == "sparse"
     assert sparse["words"] == 12
     assert sparse["words_per_second"] < MIN_WORDS_PER_SECOND
-    # No duration means no density claim; words alone decide.
-    assert check_transcript("two words", 0)["status"] == "verified"
+    # No duration means no density claim; words alone decide, and a one- or
+    # two-word result is not enough to call a unit heard (#184 guard).
+    assert MIN_WORDS == 1
+    assert check_transcript("word", 0)["status"] == "sparse"
+    assert check_transcript("two words", 0)["status"] == "sparse"
+    assert check_transcript("three words here", 0)["status"] == "verified"
+
+
+def test_short_high_density_unit_verifies():
+    # A legitimate closing unit — "The End." over three seconds — is 0.67
+    # words/s, far above the 0.1 density floor, even though it is only two
+    # words.  A flat three-word floor failed this real unit as "empty" and
+    # killed the job (cert regression); the floor must be density-aware.
+    check = check_transcript("The End.", 3.0)
+    assert check["status"] == "verified"
+    assert check["words"] == 2
+    assert check["words_per_second"] >= MIN_WORDS_PER_SECOND
+
+
+def test_two_word_silence_over_long_audio_stays_unverified():
+    # The same two words over ten minutes are near-silence: density fails, so
+    # the short unit rule cannot be used to bless a broken take.
+    check = check_transcript("The End.", 600.0)
+    assert check["status"] == "sparse"
+    assert check["words_per_second"] < MIN_WORDS_PER_SECOND
