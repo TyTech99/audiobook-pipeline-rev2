@@ -120,6 +120,9 @@ llm:
   model: "local-model"
   timeout_seconds: 120
   slots: 4
+  # Total wall clock for one chat call, retries included. A shared/busy
+  # endpoint is retried within this budget; 600s covers several 120s slots.
+  retry_budget_seconds: 600
 ```
 
 The endpoint must speak OpenAI-compatible chat completions. At install, an optional `llm:` block in the state file seeds these YAML files. After install, edit the YAML files directly.

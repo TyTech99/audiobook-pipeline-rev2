@@ -29,6 +29,9 @@ llm:
   model: "local-model"
   timeout_seconds: 120
   slots: 4
+  # Total wall clock for one analysis call, retries included. A shared/busy
+  # endpoint is retried inside this budget instead of failing the job.
+  retry_budget_seconds: 600
   # Fail the prep job when base_url/model are missing or the call errors.
   required: true
 

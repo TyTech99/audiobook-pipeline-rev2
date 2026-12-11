@@ -30,6 +30,8 @@ llm:
   timeout_seconds: 120
   # Parallel annotation seats advertised on worker register. 0 = unset.
   slots: 4
+  # Total wall clock for one chat call, retries included (busy endpoints).
+  retry_budget_seconds: 600
 
 docker:
   socket: "/var/run/docker.sock"

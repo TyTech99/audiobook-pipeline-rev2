@@ -28,6 +28,8 @@ llm:
   model: "local-model"
   timeout_seconds: 120
   slots: 4
+  # Total wall clock for one chat call, retries included.
+  retry_budget_seconds: 600
 
 queues:
   - "convert"
