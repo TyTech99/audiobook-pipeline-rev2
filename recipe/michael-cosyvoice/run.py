@@ -90,6 +90,25 @@ _declared_voice = str((MANIFEST.get("tts") or {}).get("voice") or "voices/Michae
 VOICE_PATH = RECIPE_DIR / _declared_voice
 VOICE_TRANSCRIPT_PATH = pathlib.Path(str(VOICE_PATH) + ".transcript.txt")
 
+
+def narrator_name() -> str:
+    """Resolve the reader name for the declared voice (#181 req 3).
+
+    tts.voice is authoritative and tts.voices maps that exact path to the
+    reader's name. An unmapped voice is a hard error: a silent fallback
+    would ship a name that disagrees with the audio.
+    """
+    tts = MANIFEST.get("tts") or {}
+    voice = str(tts.get("voice") or "")
+    voices = tts.get("voices") or {}
+    if not isinstance(voices, dict) or voice not in voices:
+        raise ValueError(
+            f"tts.voices has no entry for declared tts.voice {voice!r} — "
+            f"add the reader's name for '{voice}' under tts.voices in recipe.yaml"
+        )
+    return str(voices[voice])
+
+
 # Mastering chain: mastering-chain.yaml is the single declaration of the
 # mastering step (#181 slice 1) — the loudnorm params and resample rate
 # are read from it, never hardcoded. The ACX check below still uses the
@@ -380,7 +399,7 @@ def build_m4b_from_wav(
         "-movflags", "+faststart",
         "-metadata", f"title={title}",
         "-metadata", f"artist={author}",
-        "-metadata", "album_artist=Michael (CosyVoice 3)",
+        "-metadata", f"album_artist={narrator_name()}",
         "-metadata", "genre=Audiobook",
     ]
     if has_cover:
@@ -1540,6 +1559,72 @@ def synthesize_chains(
 # ---------------------------------------------------------------------------
 
 
+def annotation_record(
+    engine: str,
+    cues: dict[str, dict[str, Any]],
+    llm_settings: dict[str, Any] | None,
+    contract_configured: bool,
+    chapters_to_annotate: list[Any],
+    checkpoint_count: int | None = None,
+) -> dict[str, Any]:
+    """Explicit annotation record for THIS run (#181 req 4).
+
+    Every run produces one, including disabled annotation and resumes where
+    all chapters came from checkpoints. The state is derived from observed
+    facts — produced cues and restored checkpoints — not from the branch
+    that happened to run: an unreachable LLM produces no annotations, and
+    zero checkpoints is not a resume. checkpoint_count=None means unknown
+    (standalone callers that did not load checkpoints).
+    """
+    produced = any(
+        entry.get("cues") is not None
+        for entry in cues.values()
+    )
+    if not llm_settings:
+        state = "disabled:llm-unset"
+    elif not contract_configured:
+        state = "disabled:no-contract"
+    elif not chapters_to_annotate:
+        state = (
+            "annotated:all-chapters-checkpointed"
+            if checkpoint_count != 0 else "no-annotations-produced"
+        )
+    elif not produced:
+        state = "no-annotations-produced"
+    else:
+        state = "annotated"
+    return {
+        "engine": engine,
+        "state": state,
+        "segments": {
+            seg_id: {
+                "cues": entry.get("cues"),
+                "state_after": entry.get("state_after"),
+            }
+            for seg_id, entry in cues.items()
+        },
+    }
+
+
+def write_annotation_record(
+    path: pathlib.Path,
+    engine: str,
+    cues: dict[str, dict[str, Any]],
+    llm_settings: dict[str, Any] | None,
+    contract_configured: bool,
+    chapters_to_annotate: list[Any],
+    checkpoint_count: int | None = None,
+) -> None:
+    """Write annotated-script.json unconditionally."""
+    path.write_text(json.dumps(
+        annotation_record(
+            engine, cues, llm_settings, contract_configured,
+            chapters_to_annotate, checkpoint_count,
+        ),
+        indent=2,
+    ))
+
+
 def load_script(input_dir: pathlib.Path) -> dict[str, Any]:
     """Load and validate the narrator script."""
     script_path = input_dir / "script.json"
@@ -1561,6 +1646,37 @@ def load_metadata(input_dir: pathlib.Path) -> dict[str, Any]:
     return {}
 
 
+def build_output_metadata(
+    title: str,
+    author: str,
+    script: dict[str, Any],
+    chapter_info: list[dict[str, Any]],
+    full_duration: float,
+    style: str,
+    recipe_version: str,
+) -> dict[str, Any]:
+    """The metadata.json block shipped with the audiobook.
+
+    The narrator is resolved from the declared voice (tts.voice ->
+    tts.voices), never hardcoded (#181 req 3).
+    """
+    return {
+        "title": title,
+        "author": author,
+        "narrator": narrator_name(),
+        "recipe": "michael-cosyvoice",
+        "recipe_version": recipe_version,
+        "performance_style": style,
+        "language": script.get("language", "en"),
+        "total_chapters": len(chapter_info),
+        "total_duration_seconds": round(full_duration, 1),
+        "sample_rate": PACK_SAMPLE_RATE,
+        "mp3_bitrate": MP3_BITRATE,
+        "m4b_codec": "aac",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
 def main() -> int:
     start_time = time.time()
     log.info("Recipe starting: input=%s output=%s", INPUT_DIR, OUTPUT_DIR)
@@ -1578,6 +1694,15 @@ def main() -> int:
     # the recipe and its absence is a packaging error, not a fallback.
     if synthesis_mode() == "zero_shot" and not VOICE_TRANSCRIPT_PATH.exists():
         log.error("Reference transcript %s does not exist", VOICE_TRANSCRIPT_PATH)
+        return 1
+
+    # #181 req 3: the declared voice must name a reader BEFORE any synthesis.
+    # A missing tts.voices entry is a declaration error, not a packaging-time
+    # surprise after the model has already synthesized credits and chapters.
+    try:
+        narrator_name()
+    except ValueError as exc:
+        log.error("Voice declaration error: %s", exc)
         return 1
 
     # GPU or fail (#103): synthesis never runs CPU-only. A missing CUDA
@@ -1703,16 +1828,16 @@ def main() -> int:
     # seats, segments serial within a chapter with state passing (docs:
     # recipe-schema.md Chunk Strategy). Cues are metadata keyed by
     # segment ID; the clean script stays the single text authority.
+    chapters_to_annotate = [
+        ch for ch in script["chapters"]
+        if ch.get("segments") and ch.get("chapter") not in existing_checkpoints
+    ]
     if llm_settings and contract.configured:
         slots = max(1, int(llm_settings.get("slots") or 2))
         log.info(
             "LLM annotation enabled (engine=%s, declared tags=%s, seats=%d, model=%s)",
             contract.engine, sorted(contract.declared_tag_set), slots, llm_settings["model"],
         )
-        chapters_to_annotate = [
-            ch for ch in script["chapters"]
-            if ch.get("segments") and ch.get("chapter") not in existing_checkpoints
-        ]
         if chapters_to_annotate:
             if slots == 1 or len(chapters_to_annotate) == 1:
                 for ch in chapters_to_annotate:
@@ -1730,22 +1855,21 @@ def main() -> int:
                         annotation_cues.update(cues_map)
                         _merge_annotation_stats(annotation_stats, stats)
             log.info("Annotation pass complete: %s", annotation_stats)
-            annotated_path = OUTPUT_DIR / "annotated-script.json"
-            annotated_path.write_text(json.dumps(
-                {
-                    "engine": contract.engine,
-                    "segments": {
-                        seg_id: {"cues": entry.get("cues"), "state_after": entry.get("state_after")}
-                        for seg_id, entry in annotation_cues.items()
-                    },
-                },
-                indent=2,
-            ))
-            log.info("Annotated-script cues for %d segments -> %s", len(annotation_cues), annotated_path)
     elif llm_settings:
         log.info("LLM set but the engine declares no annotation contract — clean text")
     else:
         log.info("LLM annotation disabled (LLM_BASE_URL/LLM_MODEL not set), using clean text")
+
+    # #181 req 4: the record ships on EVERY run, including disabled annotation
+    # and resumes where every chapter came from a checkpoint. The state field
+    # says which branch ran so the file is never silently absent.
+    annotated_path = OUTPUT_DIR / "annotated-script.json"
+    write_annotation_record(
+        annotated_path, contract.engine, annotation_cues,
+        llm_settings, contract.configured, chapters_to_annotate,
+        len(existing_checkpoints),
+    )
+    log.info("Annotation record (%d segments) -> %s", len(annotation_cues), annotated_path)
 
     # The gate's needles now carry every per-segment direction the annotator
     # emitted — the exact strings the engine is handed in instruct2 mode. A
@@ -1992,21 +2116,9 @@ def main() -> int:
     coverage["retail_sample_checked_s"] = round(get_audio_duration(layout["retail_sample"]), 1)
 
     # Metadata
-    output_metadata = {
-        "title": title,
-        "author": author,
-        "narrator": "Michael (CosyVoice 3)",
-        "recipe": "michael-cosyvoice",
-        "recipe_version": recipe_version,
-        "performance_style": style,
-        "language": script.get("language", "en"),
-        "total_chapters": len(chapter_info),
-        "total_duration_seconds": round(full_duration, 1),
-        "sample_rate": PACK_SAMPLE_RATE,
-        "mp3_bitrate": MP3_BITRATE,
-        "m4b_codec": "aac",
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
+    output_metadata = build_output_metadata(
+        title, author, script, chapter_info, full_duration, style, recipe_version,
+    )
     layout["metadata"].write_text(json.dumps(output_metadata, indent=2))
 
     # QC report

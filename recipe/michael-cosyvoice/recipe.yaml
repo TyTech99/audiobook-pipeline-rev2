@@ -74,6 +74,9 @@ tts:
   format: "mp3"
   chunk_size: 300         # Characters per TTS call
   voice: "voices/ggardner.wav"  # expressive human reference — Grover Gardner reading the public-domain introduction to The Prince; the flat demo clip voices/Michael.wav stays bundled for A/B
+  voices:                 # Reader names for the bundled voices (#181 req 3); tts.voice selects one, run.py resolves the name from this map — no second name declaration.
+    voices/ggardner.wav: "Grover Gardner"
+    voices/Michael.wav: "Michael"
   seed: 1234              # Fixed seed, re-applied per call (deterministic takes)
   engine_flags:           # Performance flags (#93); RECIPE_* envs are kill switches
     fp16: true            # autocast LLM + flow (bandwidth-bound LLM: halves traffic)
@@ -101,8 +104,6 @@ packaging:
       codec: "mp3"
       bitrate: "192k"
       cbr: true
-  metadata:
-    narrator: "Michael (CosyVoice 3)"
   cover_art:
     required: false
     min_size: 600
