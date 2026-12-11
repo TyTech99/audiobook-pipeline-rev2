@@ -1,0 +1,35 @@
+# Mastering chain for the ggardner-indextts recipe
+# Applied via ffmpeg after TTS generation, before packaging.
+#
+# Target: ACX-compliant loudness with safety margin.
+# - Integrated loudness: -18 LUFS. The documented ACX window is -23.0 to -18.0
+#   inclusive; -18 is the ceiling-normal choice (the loudest ACX-compliant target).
+# - True peak: -3.0 dBTP (below ACX -3 dB ceiling)
+# - LRA: 11 LU (moderate dynamic range for speech)
+
+chain:
+  - stage: "loudnorm"
+    filter: "loudnorm"
+    params:
+      I: -18          # Integrated loudness (LUFS) — ACX ceiling-normal choice
+      TP: -3          # True peak (dBTP)
+      LRA: 11         # Loudness range (LU)
+      linear: true    # Two-pass linear normalization
+
+  - stage: "resample"
+    filter: "aresample"
+    params:
+      frequency: 44100   # ACX standard sample rate
+
+  - stage: "channels"
+    filter: "aformat"
+    params:
+      channel_layouts: "mono"   # ACX requires mono
+
+# QC thresholds (measured after mastering)
+qc:
+  target_loudness_lufs: -18.0
+  loudness_tolerance: 0.0       # exact ceiling target; ±1 would exceed the ACX ceiling
+  max_true_peak_db: -3.0
+  max_noise_floor_db: -60.0     # ACX requirement
+  min_duration_seconds: 1.0     # Reject empty chapters
