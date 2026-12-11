@@ -20,7 +20,7 @@ class StubRunner(RecipeRunner):
         self.code = code
         self.calls = []
 
-    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None, cancel_check=None) -> int:
+    def run(self, image: str, input_dir: str, output_dir: str, env: dict, models_dir: str | None = None, cancel_check=None, checkpoint_dir: str | None = None) -> int:
         self.calls.append({"image": image, "input": input_dir, "output": output_dir, "env": env})
         if self.code != 0:
             return self.code
@@ -353,7 +353,7 @@ def test_process_job_raises_job_cancelled_mid_run_and_skips_complete(tmp_path):
     http = _fake_http_for_cancel()
 
     class CancelDuringRunner(StubRunner):
-        def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
+        def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None, checkpoint_dir=None):
             redis_fixture.flag = True  # cancel arrives while the recipe runs
             cancel_check()  # propagate the cancel, as the polling loop would
 

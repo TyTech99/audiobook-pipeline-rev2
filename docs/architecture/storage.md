@@ -106,6 +106,28 @@ cannot drift from the presign and completion containment rules. A job row
 that already carries an `s3://` URL keeps resolving through the same
 prefixes (`coordinator/services/jobs.py:54, 70-80`).
 
+## Resume checkpoints under the job prefix (#196)
+
+Chapter checkpoints — the recipe's mastered-chapter WAVs, and prep's per-page
+OCR records — are resume state, not payload. They live under the job's own
+storage prefix at `{tree}/{job_id}/checkpoint/`, beside the artifact tree they
+belong to (`audio/{job_id}/checkpoint/` for convert, `packages/{job_id}/`-side
+for the prep worker's local page records), and are pruned once the job
+succeeds:
+
+- The convert worker mounts the job's checkpoint directory into the recipe
+  container at `/checkpoint` (`CHECKPOINT_DIR`), so the recipe never writes
+  checkpoints into the staging output tree the worker deletes on every exit
+  (`worker/tts/worker.py`). Completed attempts are mirrored to the job's
+  `s3://.../checkpoint/` prefix with the coordinator's presigned PUTs, and a
+  retry restores them before the recipe starts — a job-level retry resumes
+  completed chapters instead of re-synthesizing them.
+- Workers hold no delete rights, so the s3:// checkpoint copy is pruned by the
+  coordinator when it records a successful convert completion
+  (`coordinator/services/jobs.py`, `_prune_checkpoints`, via
+  `storage.delete_prefix`). A failed attempt keeps its checkpoints for the
+  retry; the worker removes the local copy on success and on cancellation.
+
 ## The presigned URL flow
 
 Flow (all citations at this commit):

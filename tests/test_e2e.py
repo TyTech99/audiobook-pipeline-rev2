@@ -349,7 +349,7 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
     from worker.tts.worker import RecipeRunner, TTSWorker
 
     class StubRunner(RecipeRunner):
-        def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None):
+        def run(self, image, input_dir, output_dir, env, models_dir=None, cancel_check=None, checkpoint_dir=None):
             out = pathlib.Path(output_dir)
             (out / "m4b").mkdir(parents=True, exist_ok=True)
             (out / "mp3").mkdir(parents=True, exist_ok=True)

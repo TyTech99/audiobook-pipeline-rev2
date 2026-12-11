@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import pathlib
 import threading
 import time
 import uuid
@@ -16,6 +17,7 @@ from worker.common.llm_client import llm_env, llm_settings_from_mapping
 from worker.common.settings import flatten_worker_settings
 from worker.common.storage import (
     _s3_key,
+    checkpoint_location,
     download_dir,
     get_presigned,
     presign_job_objects,
@@ -45,6 +47,7 @@ class RecipeRunner:
         env: dict,
         models_dir: str | None = None,
         cancel_check=None,
+        checkpoint_dir: str | None = None,
     ) -> int:
         raise NotImplementedError
 
@@ -66,6 +69,7 @@ class DockerRecipeRunner(RecipeRunner):
         env: dict,
         models_dir: str | None = None,
         cancel_check=None,
+        checkpoint_dir: str | None = None,
         poll_seconds: float = 5,
     ) -> int:
         import docker.types
@@ -76,6 +80,13 @@ class DockerRecipeRunner(RecipeRunner):
             input_dir: {"bind": "/input", "mode": "ro"},
             output_dir: {"bind": "/output", "mode": "rw"},
         }
+        # #196: chapter checkpoints live under the job's storage prefix, not
+        # in the staging output tree; the recipe writes them through this
+        # mount (CHECKPOINT_DIR=/checkpoint) and the worker keeps them across
+        # attempts, so a retry resumes completed chapters instead of
+        # re-synthesizing them.
+        if checkpoint_dir:
+            volumes[str(checkpoint_dir)] = {"bind": "/checkpoint", "mode": "rw"}
         # Persistent model cache: engine weights download once, not per job
         # (#88). The worker owns the convention (env HF_HOME=/models/huggingface);
         # the runner only mounts the host dir at /models.
@@ -242,6 +253,68 @@ class TTSWorker:
             put_presigned(urls[_s3_key(uri)], data, self.http)
         return f"s3://{bucket}/{prefix}/"
 
+    def _restore_checkpoints(self, job: dict, prefix: str, dest) -> None:
+        """Fetch this job's completed-chapter checkpoints (#196).
+
+        `prefix` is the s3:// checkpoint prefix under the job's storage
+        prefix; `dest` is the local dir the recipe container mounts. The
+        manifest is written last by _persist_checkpoints, so its presence
+        means the listed chapter WAVs were uploaded as a set. A missing or
+        unreadable manifest is a clean start, not a failure.
+        """
+        manifest_uri = prefix + "manifest.json"
+        try:
+            urls = self._presign(job, [{"key": _s3_key(manifest_uri), "method": "get"}])
+            manifest = json.loads(get_presigned(urls[_s3_key(manifest_uri)], self.http))
+        except Exception as exc:  # noqa: BLE001 - absent manifest = first attempt
+            logger.info("No readable checkpoint manifest at %s (%s); starting clean", manifest_uri, exc)
+            return
+        # Names must be plain filenames: a manifest must never steer writes
+        # outside the checkpoint dir.
+        names = [
+            name for name in manifest.get("files", [])
+            if name and pathlib.Path(name).name == name
+        ]
+        if not names:
+            return
+        uris = [prefix + name for name in names]
+        urls = self._presign(job, [{"key": _s3_key(uri), "method": "get"} for uri in uris])
+        restored = 0
+        for name, uri in zip(names, uris):
+            try:
+                (pathlib.Path(dest) / name).write_bytes(get_presigned(urls[_s3_key(uri)], self.http))
+                restored += 1
+            except Exception as exc:  # noqa: BLE001 - resume with what is readable
+                logger.warning("Checkpoint %s unavailable: %s", uri, exc)
+        logger.info("Restored %d/%d chapter checkpoints from %s", restored, len(names), prefix)
+
+    def _persist_checkpoints(self, job: dict, prefix: str | None, src) -> None:
+        """Upload this attempt's completed-chapter checkpoints (#196).
+
+        Runs before the staging tree is deleted, on success and on failure:
+        a failed attempt's finished chapters are exactly what the retry
+        resumes. The manifest goes last so a half-uploaded set is never
+        treated as complete.
+        """
+        if not prefix:
+            return
+        files = sorted(pathlib.Path(src).glob("chapter-*.wav"))
+        if not files:
+            return
+        uri_of = {path.name: prefix + path.name for path in files}
+        manifest_uri = prefix + "manifest.json"
+        objects = [{"key": _s3_key(uri), "method": "put"} for uri in uri_of.values()]
+        objects.append({"key": _s3_key(manifest_uri), "method": "put"})
+        urls = self._presign(job, objects)
+        for name, uri in uri_of.items():
+            put_presigned(urls[_s3_key(uri)], (pathlib.Path(src) / name).read_bytes(), self.http)
+        put_presigned(
+            urls[_s3_key(manifest_uri)],
+            json.dumps({"files": sorted(uri_of)}).encode(),
+            self.http,
+        )
+        logger.info("Persisted %d chapter checkpoints to %s", len(files), prefix)
+
     def check_cancelled(self, job_id: str) -> None:
         """Check if a job has been cancelled. Raises JobCancelled if so."""
         if self.redis.exists(f"job:cancel:{job_id}"):
@@ -395,14 +468,28 @@ class TTSWorker:
         job_root = pathlib.Path(storage_root) / "tmp" / job_id
         input_dir = job_root / "input"
         output_dir = job_root / "output"
+        # #196: chapter checkpoints are resume state for THIS job, so they
+        # live under the job's own storage prefix — never in the staging tree
+        # (deleted below on every exit) and never in the output dir (uploaded
+        # as payload). A job-level retry reuses the job_id, so the next
+        # attempt finds them and the recipe skips completed chapters.
+        storage_prefix = (
+            job.get("output_prefix")
+            or self.settings.get("output_prefix")
+            or f"file://{storage_root}/audio/{job_id}/"
+        )
+        checkpoint_dir, checkpoint_s3_prefix = checkpoint_location(storage_prefix, storage_root)
         input_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
         try:
 
             package_url = job.get("package_url") or job.get("input_url") or ""
             if not package_url:
                 raise RuntimeError("convert job missing package_url and input_url")
             self.check_cancelled(job_id)
+            if checkpoint_s3_prefix:
+                self._restore_checkpoints(job, checkpoint_s3_prefix, checkpoint_dir)
             if package_url.startswith("s3://"):
                 self._download_s3_package(job, package_url, input_dir)
             else:
@@ -413,6 +500,7 @@ class TTSWorker:
                 "RECIPE_VERSION": recipe.get("version", ""),
                 "PERFORMANCE_STYLE": job.get("performance_style", "neutral"),
                 "COVER_ART": "/input/cover.jpg",
+                "CHECKPOINT_DIR": "/checkpoint",
             }
             env.update(llm_env(llm_settings_from_mapping(self.settings)))
 
@@ -437,6 +525,7 @@ class TTSWorker:
                 image, str(input_dir), str(output_dir), env,
                 models_dir=str(models_dir) if models_dir else None,
                 cancel_check=self._cancel_check(job_id),
+                checkpoint_dir=str(checkpoint_dir),
             )
             self.check_cancelled(job_id)
             if code != 0:
@@ -454,7 +543,22 @@ class TTSWorker:
                 output_prefix = self.settings.get("output_prefix") or f"file://{root}/audio/{job_id}/"
                 output_url = upload_dir(output_dir, output_prefix)
             self.check_cancelled(job_id)
+        except JobCancelled:
+            # A cancelled job is never retried, so its resume state is dead;
+            # do not leave checkpoint residue behind for a job that ships
+            # nothing.
+            shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            raise
         finally:
+            # #196: resume state must outlive the staging tree. Persist this
+            # attempt's chapter checkpoints to the job's storage prefix
+            # before the staging dir is deleted, so the next attempt (this
+            # node or another) resumes instead of re-synthesizing. Best
+            # effort: a persist failure must never mask the job's own error.
+            try:
+                self._persist_checkpoints(job, checkpoint_s3_prefix, checkpoint_dir)
+            except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+                logger.warning("Checkpoint persist failed for %s: %s", job_id, exc)
             # Job staging cleanup; a crash leaves inert data under
             # <storage_root>/tmp/, never a broken bind path.
             shutil.rmtree(job_root, ignore_errors=True)
@@ -464,6 +568,10 @@ class TTSWorker:
             headers=self._headers(),
             json={"output_url": output_url, "claim_token": job.get("_claim_token")},
         )
+        # #196: the job is complete, so its resume state is spent. The local
+        # copy is removed here; the s3:// copy is pruned coordinator-side
+        # when it records the completion (workers hold no delete rights).
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
 
         return {"job_id": job_id, "output_url": output_url}
 

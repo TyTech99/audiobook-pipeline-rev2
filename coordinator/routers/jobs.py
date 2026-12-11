@@ -141,10 +141,13 @@ def _any_principal(principal: Principal = Depends(get_principal)) -> Principal:
 def complete_job(
     job_id: UUID,
     body: JobCompleteIn,
+    request: Request,
     principal: Principal = Depends(_any_principal),
     conn: Connection = Depends(get_conn),
 ):
-    return job_service.complete_job(conn, job_id, body.model_dump(), principal)
+    return job_service.complete_job(
+        conn, job_id, body.model_dump(), principal, request.app.state.settings
+    )
 
 
 @router.post("/{job_id}/fail")
