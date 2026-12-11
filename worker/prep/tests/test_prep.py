@@ -509,7 +509,7 @@ def test_llm_analyzer_normalizes_response():
     from worker.prep.llm.analyzer import LLMAnalyzer
 
     class FakeHttp:
-        def post(self, url, headers=None, json=None):
+        def post(self, url, headers=None, json=None, timeout=None):
             body = {
                 "choices": [
                     {
@@ -606,7 +606,7 @@ def test_llm_client_chat_text_plain_completion():
     captured = {}
 
     class FakeHttp:
-        def post(self, url, headers=None, json=None):
+        def post(self, url, headers=None, json=None, timeout=None):
             captured["body"] = json
             return type("R", (), {
                 "status_code": 200,

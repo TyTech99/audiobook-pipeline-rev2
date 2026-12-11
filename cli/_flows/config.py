@@ -56,12 +56,15 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
     """
     state = state or {}
     existing = existing or {}
-    from_state = state.get("llm") if isinstance(state.get("llm"), dict) else {}
+    from_state_raw = state.get("llm")
+    from_state = from_state_raw if isinstance(from_state_raw, dict) else {}
     defaults = {
         "api_key": "",
         "model": "local-model",
         "timeout_seconds": 120,
         "slots": 4,
+        # Wall clock for one chat call including retries on a busy endpoint.
+        "retry_budget_seconds": 600,
     }
     out = dict(defaults)
     out.update({k: v for k, v in existing.items() if v is not None and v != ""})
@@ -82,6 +85,11 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
         out["timeout_seconds"] = state["llm_timeout_seconds"]
     if state.get("llm_slots") is not None and "slots" not in from_state:
         out["slots"] = state["llm_slots"]
+    if (
+        state.get("llm_retry_budget_seconds") is not None
+        and "retry_budget_seconds" not in from_state
+    ):
+        out["retry_budget_seconds"] = state["llm_retry_budget_seconds"]
     try:
         out["timeout_seconds"] = int(out.get("timeout_seconds") or 120)
     except (TypeError, ValueError):
@@ -90,6 +98,10 @@ def resolve_llm_config(state: dict | None = None, existing: dict | None = None) 
         out["slots"] = int(out.get("slots") or 0)
     except (TypeError, ValueError):
         out["slots"] = 0
+    try:
+        out["retry_budget_seconds"] = int(out.get("retry_budget_seconds") or 600)
+    except (TypeError, ValueError):
+        out["retry_budget_seconds"] = 600
     out["base_url"] = str(out.get("base_url") or "").strip()
     if not out["base_url"]:
         raise PolicyError(
@@ -128,6 +140,7 @@ def apply_llm_to_config_yaml(text: str, llm: dict) -> str:
         "model": llm.get("model") or "",
         "timeout_seconds": int(llm.get("timeout_seconds") or 120),
         "slots": int(llm.get("slots") or 0),
+        "retry_budget_seconds": int(llm.get("retry_budget_seconds") or 600),
     }
     data["llm"] = block
     return yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
@@ -176,6 +189,7 @@ def render_node_env(state: dict, llm: dict | None = None) -> dict:
         "LLM_MODEL": str(llm.get("model") or ""),
         "LLM_TIMEOUT_SECONDS": str(llm.get("timeout_seconds") or 120),
         "LLM_SLOTS": str(llm.get("slots") or 0),
+        "LLM_RETRY_BUDGET_SECONDS": str(llm.get("retry_budget_seconds") or 600),
     }
 
 
