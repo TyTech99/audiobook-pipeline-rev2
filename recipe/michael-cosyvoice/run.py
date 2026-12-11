@@ -1667,10 +1667,17 @@ def main() -> int:
 
     # Prompt-leak gate (#184): a restored checkpoint is audio an earlier
     # attempt synthesized, and the gate runs after checkpointing for chapters
-    # mastered in THIS run — so a leak the first attempt caught is sitting in
-    # the checkpoint the retry trusts. Gate every restored checkpoint BEFORE
-    # it is used: one that narrates prompt text is dropped here (file
-    # deleted, chapter re-synthesized this run), never shipped untouched.
+    # mastered in THIS run — so a bad take the first attempt caught is sitting
+    # in the checkpoint the retry trusts. Gate every restored checkpoint BEFORE
+    # it is used: one that narrates prompt text is dropped here (file deleted,
+    # chapter re-synthesized this run), never shipped untouched. ANY gate
+    # failure here — a leak, or a take we could not verify (#18) — means the
+    # checkpoint is not trustworthy and is dropped the same way: a restored
+    # checkpoint that merely fails the job bricks every retry, because the
+    # checkpoint outlives the attempt's staging tree (#196/#201) and the retry
+    # reloads and re-refuses the same audio forever. Fail-closed is preserved
+    # where it matters: a FRESH take that cannot be verified still fails the
+    # job (that gate runs before the chapter is checkpointed).
     coverage = leak_gate.coverage_block(
         chapters_total=sum(1 for ch in script["chapters"] if ch.get("segments")),
         sample_seconds=leak_gate_sample_seconds(),
@@ -1681,12 +1688,10 @@ def main() -> int:
         try:
             gate_audio(cp_wav, base_needles, coverage, where=f"checkpoint chapter {ch_num}")
         except leak_gate.GateFailure as exc:
-            if exc.verdict != "leak":
-                return fail_on_gate(exc)
             log.error(
-                "PROMPT LEAK in checkpoint chapter %d: %s — dropping the checkpoint, "
-                "re-synthesizing this chapter",
-                ch_num, exc,
+                "PROMPT LEAK GATE (%s) on checkpoint chapter %d: %s — dropping the "
+                "checkpoint, re-synthesizing this chapter",
+                exc.verdict, ch_num, exc,
             )
             cp_wav.unlink(missing_ok=True)
             del existing_checkpoints[ch_num]

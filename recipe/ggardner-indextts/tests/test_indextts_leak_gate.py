@@ -217,3 +217,51 @@ def test_indextts_gate_fails_an_empty_transcript(monkeypatch, tmp_path):
     assert "no words returned" in block["error"]
     statuses = {c["where"]: c["status"] for c in block["chapters"]}
     assert statuses["chapter 2"] == "empty"
+
+
+def test_indextts_gate_invalidates_an_unverified_restored_checkpoint(monkeypatch, tmp_path):
+    # #18: an unverifiable RESTORED checkpoint must be dropped and re-synthesized.
+    # The checkpoint outlives the attempt that wrote it (#196/#201), so a restored
+    # chapter that only fails the job bricks every retry: the same checkpoint is
+    # re-loaded and re-refused forever. "We could not look" is never "no leak",
+    # but it is also never "ship nothing" — the chapter must be treated like a
+    # failed take (drop the checkpoint, synthesize fresh), while a FRESH take that
+    # cannot be verified still fails the job (see
+    # test_indextts_gate_fails_an_empty_transcript).
+    #
+    # IndexTTS has no CHECKPOINT_DIR override (run.py:866), so the checkpoint
+    # lives at OUTPUT_DIR/checkpoint. The fake transcriber keys by basename, so
+    # the restored checkpoint and the fresh mastered take of the same chapter
+    # number would collide — this test overrides run.transcribe with a
+    # relpath-keyed fake instead (checkpoint/ vs bare name).
+    checkpoint_dir = tmp_path / "output" / "checkpoint"
+    checkpoint_dir.mkdir(parents=True)
+    # A previous attempt checkpointed both chapters; chapter 2's take came back
+    # unverifiable (the transcriber returned no words for it).
+    _write_tone_wav(checkpoint_dir / "chapter-001.wav")
+    _write_tone_wav(checkpoint_dir / "chapter-002.wav")
+
+    output_dir, calls = _install(monkeypatch, tmp_path, {})
+
+    def relpath_transcribe(path):
+        p = pathlib.Path(path)
+        key = f"checkpoint/{p.name}" if p.parent.name == "checkpoint" else p.name
+        if key == "checkpoint/chapter-002.wav":
+            text = ""
+        elif key == "opening.wav":
+            text = CREDIT
+        else:
+            text = CLEAN
+        return {"text": text, "seconds_checked": 1.0, "engine": "whisper-tiny"}
+
+    monkeypatch.setattr(run, "transcribe", relpath_transcribe)
+
+    exit_code = run.main()
+
+    assert exit_code == 0
+    # The unverified checkpoint was dropped, so chapter 2 was re-synthesized.
+    assert "seg-002.wav" in calls
+    # ...and the verified chapter 1 checkpoint was still trusted.
+    assert "seg-001.wav" not in calls
+    block = json.loads((output_dir / "qc-report.json").read_text())["prompt_leak_gate"]
+    assert block["verdict"] == "pass"
