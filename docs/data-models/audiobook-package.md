@@ -39,7 +39,7 @@ The M4B file is an MPEG-4 Part 14 (ISO Base Media File Format) container with au
 | Field | Value | Description |
 |-------|-------|-------------|
 | `ftyp` major brand | `M4B ` | Audiobook brand (trailing space) |
-| `ftyp` compatible brands | `M4A `, `isom`, `mp42` | Compatibility list |
+| `ftyp` compatible brands | `M4B `, `iso2`, `mp41` | Compatibility list as ffmpeg writes it |
 | `stik` atom | `2` | Media type: audiobook |
 
 The `stik=2` flag tells Apple Books and compatible players to treat the file as an audiobook (resume position, chapter navigation, file under Books instead of Music).
@@ -80,7 +80,7 @@ M4B files support two incompatible chapter formats. The pipeline writes **both**
 Documented in Apple Technical Note TN2174. This is a disabled text track referenced from the audio track.
 
 - Separate track with handler type `text`
-- Media information uses `nmhd` (Null Media Header)
+- Media information uses `gmhd` (QuickTime generic media header, as ffmpeg writes it)
 - Sample entry: MPEG-4 Timed Text (`TextSampleEntry`)
 - Sample format: 16-bit unsigned integer (byte length of title) followed by UTF-8 title string
 - Track header: `track_enabled` flag = 0 (disabled)
@@ -88,7 +88,7 @@ Documented in Apple Technical Note TN2174. This is a disabled text track referen
 
 #### 2. Nero `chpl` Atom (for VLC, Android, other players)
 
-A simple list inside `moov` → `udta` → `chpl`:
+A simple list inside `moov` (ffmpeg writes it as a direct child of `moov`; readers also accept `moov` → `udta` → `chpl`):
 
 - FullBox with version, flags, unknown (usually 0), chapter count
 - Per chapter: 64-bit timestamp (in 100-nanosecond units from start), 8-bit title length, UTF-8 title
@@ -295,7 +295,7 @@ The `qc-report.json` file contains the detailed quality control results.
 
 An audiobook package is valid if and only if:
 
-1. **M4B container**: `ftyp` brand is `M4B `, `stik` atom is `2`
+1. **M4B container**: `ftyp` brand is `M4B `, `stik` atom is `2` inside `moov` → `udta` → `meta` → `ilst` (a `stik` anywhere else is ignored by players)
 2. **M4B audio**: AAC-LC, 44.1 kHz, consistent channels
 3. **MP3 chapters**: MP3, 192 kbps CBR, 44.1 kHz, consistent channels
 4. **Levels**: RMS -23 to -18 dB, peak ≤ -3 dB, noise floor ≤ -60 dB

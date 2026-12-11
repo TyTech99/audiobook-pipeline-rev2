@@ -20,8 +20,8 @@ Docs source: `docs/data-models/voice-recipe.md` (field tables),
 | `mastering.target_rms_db` ACX -23..-18 | mastering-chain.yaml loudnorm I=-18, read by run.py mastering_filter, measured in qc | ✅ (both YAMLs were -16; fixed #181) |
 | `mastering.max_peak_db` / `max_noise_floor_db` | acx_verdict measured | ✅ |
 | `mastering.room_tone_ms` head/tail | run.py _room_tone_filter (1000/3000) | ✅ 2026-11-22 |
-| `packaging` m4b aac 96k, stik=2, ftyp M4B | build_m4b_from_wav + _patch_stik | ✅ |
-| `packaging.chapters.style: both` (quicktime + nero) | **ffmpeg writes chpl natively** — verified in output: 3 markers, correct timestamps; _patch_nero_chapters kept as guarded safety net | ✅ (false gap in the 2026-11-22 trace: verified in output, not code) |
+| `packaging` m4b aac 96k, stik=2, ftyp M4B | build_m4b_from_wav + common/pkg.finalize_m4b — stik written as a real `moov/udta/meta/ilst` entry, then all three claims read back from the built file (#185) | ✅ 2026-12-10 (the old `_patch_stik` appended a top-level box after `mdat`; players ignored it) |
+| `packaging.chapters.style: both` (quicktime + nero) | ffmpeg writes the QuickTime text track and the `chpl` atom; `finalize_m4b` writes `chpl` only when the muxer did not, and validates marker count/timestamps against the segment list (#185) | ✅ 2026-12-10 (the old chpl splice was off by 4 and could only run on an ffmpeg that wrote no chpl) |
 | `packaging.chapters.read_header` (docs example true) | packaging.yaml read_header: false — **unruled divergence, operator decision** | ⚠️ flagged |
 | `packaging.metadata.template` (jinja2) | hardcoded metadata.json (same fields) — **structural divergence** | ⚠️ flagged |
 | `packaging.cover_art.required: true` | recipe.yaml required: false — samples carry covers; **unruled divergence** | ⚠️ flagged |

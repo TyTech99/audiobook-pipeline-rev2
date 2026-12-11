@@ -10,7 +10,8 @@ formats:
     sample_rate: 44100
     channels: 1
     chapters:
-      style: "quicktime"       # QuickTime chapter markers
+      style: "both"            # QuickTime track (Apple Books) + Nero chpl
+                               # (VLC/Android); both are read back and verified (#185)
       read_header: false       # Don't read chapter titles aloud
     cover_art:
       embed: true

@@ -54,6 +54,7 @@ from common.annotation import (
     extract_cues_from_response,
     parse_annotation,
 )
+from common.pkg import finalize_m4b, m4b_report
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("recipe")
@@ -392,73 +393,11 @@ def build_m4b_from_wav(
             f"M4B ffmpeg failed ({exc.returncode}): {(exc.stderr or '').strip()[:800]}"
         ) from exc
 
-    # Patch stik=2 into the M4B (ffmpeg doesn't set this atom)
-    _patch_stik(m4b_path)
-    # Nero chapter markers for VLC/Android (docs: chapters.style BOTH)
-    _patch_nero_chapters(m4b_path, chapters or [])
-
-
-def _patch_stik(m4b_path: pathlib.Path) -> None:
-    """Insert a stik=2 atom into an M4B file if not present.
-
-    The validator checks for b"stik" followed by a 32-bit big-endian value of 2.
-    We append a minimal stik box at the end of the file.
-    """
-    data = m4b_path.read_bytes()
-    if b"stik" in data:
-        # Check if existing stik has value 2
-        idx = data.find(b"stik")
-        if idx + 8 <= len(data):
-            val = struct.unpack(">I", data[idx + 4 : idx + 8])[0]
-            if val == 2:
-                return
-    # Append stik box: size(8) + 'stik' + value(2)
-    stik_box = struct.pack(">I", 8) + b"stik" + struct.pack(">I", 2)
-    m4b_path.write_bytes(data + stik_box)
-
-
-def _patch_nero_chapters(m4b_path: pathlib.Path, chapters: list[dict[str, Any]]) -> None:
-    """Insert a Nero chpl atom (VLC/Android chapter markers) into the M4B.
-
-    The docs require packaging.formats[].chapters.style: BOTH — a
-    QuickTime chapter track (Apple Books, written by ffmpeg) AND a Nero
-    chpl atom (voice-recipe.md: 'nero (VLC/Android)'). ffmpeg cannot
-    write chpl, so this splices it into moov/udta and fixes the box
-    sizes. No-op when a chpl already exists.
-    """
-    if not chapters:
-        return
-    data = m4b_path.read_bytes()
-    if b"chpl" in data:
-        return
-
-    # chpl payload: version(1)=1, reserved(3), count(4 BE), then per
-    # chapter: start in 100ns ticks (8 BE), title length (2 BE), title.
-    payload = struct.pack(">B3s", 1, b"\x00\x00\x00") + struct.pack(">I", len(chapters))
-    for ch in chapters:
-        start_ms = int(ch.get("start_ms", 0))
-        title = str(ch.get("title", ""))[:255].encode("utf-8")
-        payload += struct.pack(">Q", start_ms * 10000)  # ms -> 100ns ticks
-        payload += struct.pack(">H", len(title)) + title
-    chpl_box = struct.pack(">I", 8 + len(payload)) + b"chpl" + payload
-
-    moov_idx = data.find(b"moov")
-    if moov_idx < 4:
-        log.warning("no moov box found; skipping Nero chapters")
-        return
-    udta_idx = data.find(b"udta", moov_idx)
-    if udta_idx < 4:
-        log.warning("no udta box found; skipping Nero chapters")
-        return
-    moov_size = struct.unpack(">I", data[moov_idx - 4 : moov_idx])[0]
-    udta_size = struct.unpack(">I", data[udta_idx - 4 : udta_idx])[0]
-    insert_at = udta_idx + udta_size  # end of udta = next box inside moov
-
-    out = bytearray(data[:insert_at]) + bytearray(chpl_box) + bytearray(data[insert_at:])
-    struct.pack_into(">I", out, udta_idx - 4, udta_size + len(chpl_box))
-    struct.pack_into(">I", out, moov_idx - 4, moov_size + len(chpl_box))
-    m4b_path.write_bytes(bytes(out))
-    log.info("Nero chapters written: %d markers (chpl atom)", len(chapters))
+    # Make the documented claims true and read them back (#185): a stik
+    # entry inside moov/udta/meta/ilst, the Nero chpl markers ffmpeg now
+    # writes itself, and a box-level validation that raises rather than
+    # shipping a container the docs describe wrong.
+    finalize_m4b(m4b_path, chapters or [], expect_chapters=len(chapters) if chapters else None)
 
 
 def make_silence_wav(path: pathlib.Path, seconds: float, sample_rate: int = PACK_SAMPLE_RATE) -> None:
@@ -1730,6 +1669,10 @@ def main() -> int:
         if errors.get(idx) is not None
     }
 
+    # Packaging claims are read back from the shipped bytes (#185): the old
+    # report printed m4b_ftyp/m4b_stik whether or not the patch landed.
+    packaging = m4b_report(layout["m4b"])
+
     qc_report = {
         "acx_compliant": acx["acx_compliant"],
         "reference_hash": f"sha256:{__import__('hashlib').sha256(VOICE_PATH.read_bytes()).hexdigest()}",
@@ -1751,12 +1694,14 @@ def main() -> int:
             "retail_sample": "mp3/retail-sample.mp3",
         },
         "checks": {
-            "m4b_ftyp": "M4B",
-            "m4b_stik": 2,
+            "m4b_ftyp": packaging["ftyp_major_brand"],
+            "m4b_stik": packaging["stik"],
+            "m4b_chapters": packaging["chapter_count"],
             "mp3_bitrate": MP3_BITRATE,
             "sample_rate": PACK_SAMPLE_RATE,
             "loudness_target": f"I={mastering_target_lufs():g} LUFS",
         },
+        "m4b_packaging": packaging,
         "engine": {
             "name": "cosyvoice3",
             "model_repo": COSYVOICE_REPO,

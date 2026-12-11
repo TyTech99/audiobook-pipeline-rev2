@@ -72,6 +72,33 @@ def _make_book(tmp_path: pathlib.Path) -> pathlib.Path:
     return input_dir
 
 
+def _fake_m4b_bytes(titles: tuple[str, ...] = ("Opening Credits", "Chapter One", "Chapter Two", "Closing Credits")) -> bytes:
+    """A structurally real M4B for the stubbed packaging step (#185)."""
+    from common import mp4
+
+    def box(type_: bytes, *parts: bytes) -> bytes:
+        body = b"".join(parts)
+        return struct.pack(">I", 8 + len(body)) + type_ + body
+
+    def full_box(type_: bytes, body: bytes = b"") -> bytes:
+        return box(type_, b"\x00\x00\x00\x00" + body)
+
+    ftyp = box(b"ftyp", b"M4B " + b"\x00\x00\x00\x00" + b"M4B ")
+    mvhd = full_box(b"mvhd", b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 4000))
+    chpl = mp4.chpl_payload(
+        [{"start_ms": i * 1000, "title": title} for i, title in enumerate(titles)]
+    )
+    hdlr = full_box(b"hdlr", b"\x00" * 4 + b"text" + b"\x00" * 12)
+    stsz = full_box(b"stsz", struct.pack(">I", 0) + struct.pack(">I", len(titles)))
+    trak = box(b"trak", box(b"mdia", hdlr, box(b"minf", box(b"stbl", stsz))))
+    meta_hdlr = bytes.fromhex(
+        "0000002168646c72" "00000000" "00000000" "6d646972" "6170706c"
+        "00000000" "00000000" "00"
+    )
+    udta = box(b"udta", full_box(b"meta", meta_hdlr + box(b"ilst", mp4.stik_entry(2))))
+    return ftyp + box(b"moov", mvhd, chpl, trak, udta) + box(b"mdat", b"\x00" * 32)
+
+
 def _install_fakes(monkeypatch, tmp_path, state):
     """Fake engine + stubbed audio stages; returns (output_dir, call log).
 
@@ -137,7 +164,17 @@ def _install_fakes(monkeypatch, tmp_path, state):
         lambda inputs, out: (pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True),
                              shutil.copy2(inputs[0], out)),
     )
-    monkeypatch.setattr(run, "build_m4b_from_wav", lambda *args, **kw: pathlib.Path(args[1]).write_bytes(b"fake m4b"))
+    def fake_build_m4b(wav_path, m4b_path, *args, **kwargs):
+        """Write a parseable container: run.main() measures the M4B (#185).
+
+        The builder itself is stubbed, so this stands in for it — a real
+        brand/stik/chpl/track shape rather than bytes the report cannot read.
+        """
+        m4b_path = pathlib.Path(m4b_path)
+        m4b_path.parent.mkdir(parents=True, exist_ok=True)
+        m4b_path.write_bytes(_fake_m4b_bytes())
+
+    monkeypatch.setattr(run, "build_m4b_from_wav", fake_build_m4b)
     monkeypatch.setattr(run, "wav_to_mp3", lambda src, dst: pathlib.Path(dst).write_bytes(b"fake mp3"))
     monkeypatch.setattr(run, "trim_to_duration", lambda src, dst, seconds: shutil.copy2(src, dst))
     monkeypatch.setattr(run, "get_audio_duration", lambda path: 1.0)

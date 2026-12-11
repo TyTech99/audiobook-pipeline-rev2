@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import logging
 import pathlib
-import shutil
-import struct
 import subprocess
 from typing import Any
+
+from common.mp4 import insert_chpl, insert_stik, read_chpl, report, validate_m4b
 
 log = logging.getLogger("recipe.pkg")
 
@@ -48,8 +48,10 @@ def build_m4b_from_wav(
 
     All inputs first, then output options (#109). The mp4 muxer is forced
     because the .m4b-extension default (ipod muxer) rejects mjpeg covers.
-    stik=2 is spliced in afterwards (_patch_stik) and the Nero chpl atom
-    alongside the QuickTime track (_patch_nero_chapters).
+    The documented audiobook claims are then made true and read back by
+    finalize_m4b: stik inside moov/udta/meta/ilst, Nero chpl markers
+    alongside the QuickTime chapter track, and a box-level validation
+    that raises instead of shipping a container that disagrees.
     """
     m4b_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path)]
@@ -90,52 +92,53 @@ def build_m4b_from_wav(
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"M4B ffmpeg failed ({exc.returncode}): {(exc.stderr or '').strip()[:800]}") from exc
 
-    _patch_stik(m4b_path)
-    _patch_nero_chapters(m4b_path, chapters or [])
+    finalize_m4b(m4b_path, chapters or [], expect_chapters=len(chapters) if chapters else None)
 
 
-def _patch_stik(m4b_path: pathlib.Path) -> None:
-    """Insert a stik=2 atom if not present (audiobook media flag)."""
-    data = m4b_path.read_bytes()
-    if b"stik" in data:
-        idx = data.find(b"stik")
-        if idx + 8 <= len(data):
-            val = struct.unpack(">I", data[idx + 4 : idx + 8])[0]
-            if val == 2:
-                return
-    stik_box = struct.pack(">I", 8) + b"stik" + struct.pack(">I", 2)
-    m4b_path.write_bytes(data + stik_box)
+def finalize_m4b(
+    m4b_path: pathlib.Path,
+    chapters: list[dict[str, Any]] | None = None,
+    expect_chapters: int | None = None,
+) -> dict[str, Any]:
+    """Make the documented packaging claims true, then read the file back.
+
+    ffmpeg writes the QuickTime chapter text track and (5.1 and newer) the
+    Nero ``chpl`` atom, but it never writes ``stik`` — the audiobook flag
+    Apple Books uses for resume position and Books placement (#185). The
+    claim is only true if the atom lands inside ``moov/udta/meta/ilst``
+    where players read it, never appended after ``mdat``.
+
+    ``chpl`` is written here only when the muxer did not write one; when
+    it did, it is verified rather than duplicated. The finished file is
+    then validated by reading its boxes, and a container that does not
+    match the declarations raises instead of shipping.
+    """
+    insert_stik(m4b_path)
+    if chapters and read_chpl(m4b_path.read_bytes()) is None:
+        insert_chpl(m4b_path, chapters)
+        log.info("Nero chapters written: %d markers (chpl atom)", len(chapters))
+
+    errors = validate_m4b(m4b_path, expect_chapters=expect_chapters)
+    if errors:
+        raise RuntimeError(
+            f"M4B packaging invalid ({m4b_path.name}): " + "; ".join(errors)
+        )
+    return m4b_report(m4b_path)
 
 
-def _patch_nero_chapters(m4b_path: pathlib.Path, chapters: list[dict[str, Any]]) -> None:
-    """Insert a Nero chpl atom (VLC/Android chapters) into moov/udta."""
-    if not chapters:
-        return
-    data = m4b_path.read_bytes()
-    if b"chpl" in data:
-        return
-    payload = struct.pack(">B3s", 1, b"\x00\x00\x00") + struct.pack(">I", len(chapters))
-    for ch in chapters:
-        start_ms = int(ch.get("start_ms", 0))
-        title = str(ch.get("title", ""))[:255].encode("utf-8")
-        payload += struct.pack(">Q", start_ms * 10000)
-        payload += struct.pack(">H", len(title)) + title
-    chpl_box = struct.pack(">I", 8 + len(payload)) + b"chpl" + payload
-
-    moov_idx = data.find(b"moov")
-    if moov_idx < 4:
-        log.warning("no moov box found; skipping Nero chapters")
-        return
-    udta_idx = data.find(b"udta", moov_idx)
-    if udta_idx < 4:
-        log.warning("no udta box found; skipping Nero chapters")
-        return
-    moov_size = struct.unpack(">I", data[moov_idx - 4 : moov_idx])[0]
-    udta_size = struct.unpack(">I", data[udta_idx - 4 : udta_idx])[0]
-    insert_at = udta_idx + udta_size
-
-    out = bytearray(data[:insert_at]) + bytearray(chpl_box) + bytearray(data[insert_at:])
-    struct.pack_into(">I", out, udta_idx - 4, udta_size + len(chpl_box))
-    struct.pack_into(">I", out, moov_idx - 4, moov_size + len(chpl_box))
-    m4b_path.write_bytes(bytes(out))
-    log.info("Nero chapters written: %d markers (chpl atom)", len(chapters))
+def m4b_report(m4b_path: pathlib.Path) -> dict[str, Any]:
+    """Measured packaging facts, for the QC report (never asserted)."""
+    measured = report(m4b_path.read_bytes())
+    return {
+        "ftyp_major_brand": measured["major_brand"].strip(),
+        "compatible_brands": [b.strip() for b in measured["compatible_brands"]],
+        "stik": measured["stik"],
+        "chapter_count": len(measured["chapters"] or []),
+        "chapter_titles": [title for _, title in (measured["chapters"] or [])],
+        "chapter_starts_seconds": [round(start, 3) for start, _ in (measured["chapters"] or [])],
+        "chapter_track_samples": measured["chapter_track_samples"],
+        "duration_seconds": None
+        if measured["duration_seconds"] is None
+        else round(measured["duration_seconds"], 3),
+        "top_level_boxes": measured["top_level_boxes"],
+    }

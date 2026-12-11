@@ -1,9 +1,22 @@
-"""Output validator for TTS worker output."""
+"""Output validator for TTS worker output.
+
+The M4B is checked by reading its boxes (#185): a `stik` appended after
+`mdat`, or a `chpl` spliced at the wrong offset, passes a byte scan and
+fails every real player. The box reader is shared with the recipes
+(`recipe/common/mp4.py`) so the builder and this gate cannot disagree
+about what a valid audiobook container is.
+"""
 
 from __future__ import annotations
 
 import pathlib
-import struct
+import sys
+
+try:  # recipe images put <recipe root> on PYTHONPATH; the worker image copies it
+    from common.mp4 import check_m4b  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # repo layout: no `common` package on sys.path yet
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "recipe"))
+    from common.mp4 import check_m4b
 
 
 def validate_audiobook_output(output_dir: str) -> list[str]:
@@ -40,28 +53,12 @@ def validate_audiobook_output(output_dir: str) -> list[str]:
 
 
 def _validate_m4b(path: pathlib.Path) -> list[str]:
-    errors = []
+    """Validate the audiobook container: brand, stik placement, chapters."""
     data = path.read_bytes()
     if len(data) < 16:
-        errors.append("M4B file too small")
-        return errors
-
-    ftyp = data[4:8]
-    if ftyp != b"ftyp":
-        errors.append("M4B missing ftyp box")
-        return errors
-
-    major_brand = data[8:12]
-    if major_brand != b"M4B ":
-        errors.append(f"M4B major brand is {major_brand!r}, expected b'M4B '")
-
-    if b"stik" not in data:
-        errors.append("M4B missing stik atom")
-    else:
-        idx = data.find(b"stik")
-        if idx + 8 <= len(data):
-            stik_value = struct.unpack(">I", data[idx + 4 : idx + 8])[0]
-            if stik_value != 2:
-                errors.append(f"M4B stik value is {stik_value}, expected 2")
-
-    return errors
+        return ["M4B file too small"]
+    # The recipe builder asserts the exact chapter count (it knows the
+    # segment count, credits included); this gate demands the markers and
+    # the Apple Books track and that the two agree, which is what a
+    # validator reading a file it did not build can honestly check.
+    return check_m4b(data, expect_chapters=None, require_chapters=True)

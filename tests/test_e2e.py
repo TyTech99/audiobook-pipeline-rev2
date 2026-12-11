@@ -12,6 +12,8 @@ import json
 import os
 import pathlib
 import shutil
+import struct
+import sys
 import tempfile
 import uuid
 
@@ -19,10 +21,47 @@ import fitz
 import pytest
 from fastapi.testclient import TestClient
 
-from coordinator.config import Settings
-from coordinator.main import create_app
-from package_contract import MANIFEST_VERSION, build_manifest, validate_package_dir
-from worker.prep.worker import PrepWorker
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "recipe"))
+
+from common import mp4  # noqa: E402
+from coordinator.config import Settings  # noqa: E402
+from coordinator.main import create_app  # noqa: E402
+from package_contract import MANIFEST_VERSION, build_manifest, validate_package_dir  # noqa: E402
+from worker.prep.worker import PrepWorker  # noqa: E402
+
+
+def _box(type_: bytes, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return struct.pack(">I", 8 + len(body)) + type_ + body
+
+
+def _full_box(type_: bytes, body: bytes = b"") -> bytes:
+    return _box(type_, b"\x00\x00\x00\x00" + body)
+
+
+def stub_m4b_bytes(titles: tuple[str, ...] = ("Opening Credits", "Chapter One")) -> bytes:
+    """A container the worker's packaging gate accepts (#185).
+
+    The old stub wrote ftyp plus a stray top-level stik — the exact defect
+    #185 removed — so it is built with the same helpers the recipe uses.
+    """
+    ftyp = _box(b"ftyp", b"M4B " + b"\x00\x00\x00\x00" + b"M4B ")
+    mvhd = _full_box(b"mvhd", b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 6000))
+    chpl = mp4.chpl_payload(
+        [{"start_ms": i * 2000, "title": title} for i, title in enumerate(titles)]
+    )
+    hdlr = _full_box(b"hdlr", b"\x00" * 4 + b"text" + b"\x00" * 12)
+    stsz = _full_box(b"stsz", struct.pack(">I", 0) + struct.pack(">I", len(titles)))
+    trak = _box(b"trak", _box(b"mdia", hdlr, _box(b"minf", _box(b"stbl", stsz))))
+    meta_hdlr = bytes.fromhex(
+        "0000002168646c72" "00000000" "00000000" "6d646972" "6170706c"
+        "00000000" "00000000" "00"
+    )
+    udta = _box(
+        b"udta",
+        _full_box(b"meta", meta_hdlr + _box(b"ilst", mp4.stik_entry(2))),
+    )
+    return ftyp + _box(b"moov", mvhd, chpl, trak, udta) + _box(b"mdat", b"\x00" * 32)
 
 DSN = os.environ.get(
     "DATABASE_URL",
@@ -353,9 +392,7 @@ def test_e2e_convert_job_with_stub_runner(e2e_app, clean_e2e, tmp_path):
             out = pathlib.Path(output_dir)
             (out / "m4b").mkdir(parents=True, exist_ok=True)
             (out / "mp3").mkdir(parents=True, exist_ok=True)
-            ftyp = struct.pack(">I", 24) + b"ftyp" + b"M4B " + b"\x00\x00\x00\x00" + b"M4A isommp42"
-            stik = struct.pack(">I", 8) + b"stik" + struct.pack(">I", 2)
-            (out / "m4b" / "audiobook.m4b").write_bytes(ftyp + stik)
+            (out / "m4b" / "audiobook.m4b").write_bytes(stub_m4b_bytes())
             (out / "mp3" / "chapter-001.mp3").write_bytes(b"mp3")
             (out / "mp3" / "opening-credits.mp3").write_bytes(b"mp3")
             (out / "mp3" / "closing-credits.mp3").write_bytes(b"mp3")

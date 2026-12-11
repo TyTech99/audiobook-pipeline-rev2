@@ -256,6 +256,10 @@ def test_process_job_renews_coordinator_lease_while_processing(tmp_path, monkeyp
     # Test seam: fire the heartbeat thread fast enough to renew repeatedly
     # inside a 0.5s job (production interval is 30s).
     monkeypatch.setattr(worker, "_heartbeat_interval", 0.05)
+    # This test is about the lease, not the container: SlowRunner writes no
+    # output, so the packaging gate (#185, covered by its own test) is
+    # stubbed out here rather than faking a whole audiobook package.
+    monkeypatch.setattr("worker.tts.worker.validate_audiobook_output", lambda output_dir: [])
 
     job = {
         "job_id": "j1",
