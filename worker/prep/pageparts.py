@@ -99,21 +99,55 @@ def running_lines(units, min_units=3, max_words=12, title_case_min_units=None):
     title_case_min_units: an optional lower floor for header-shaped lines -- short lines without terminal
     sentence punctuation. Issue #175: a title-case running header on fewer than `min_units` pages (a 20-page
     excerpt where the header opens only 2 pages) escaped both header_zone() and this repeat rule and was
-    narrated as body text; such lines opening at least `title_case_min_units` units are returned too."""
+    narrated as body text. The floor alone is not enough evidence, though: a two-page verse refrain or an
+    in-chapter section title also opens two pages. So the floor additionally requires header evidence --
+    the line opens a consecutive run of at least `title_case_min_units` units (same top-of-page position on
+    consecutive pages), the unit before the run ends at a sentence boundary (no body paragraph flows into
+    the line), and each opening unit carries substantial text below the line."""
     seen = {}
-    for u in units:
-        for ln in u["text"].split("\n"):
+    for idx, u in enumerate(units):
+        lines = u["text"].split("\n")
+        for pos, ln in enumerate(lines):
             if ln.strip():
                 # Strip leading and trailing roman numerals for comparison key
                 key_text = re.sub(r"^\s*" + _ROMAN_NUM + r"\s+", "", ln, flags=re.IGNORECASE)
                 key_text = re.sub(r"\s+" + _ROMAN_NUM + r"\s*$", "", key_text, flags=re.IGNORECASE)
                 k = norm(key_text)
                 if len(k) >= 4 and len(ln.split()) <= max_words:
-                    seen.setdefault(k, [0, ln.strip(), ln.rstrip().endswith((".", "!", "?"))])[0] += 1
+                    entry = seen.setdefault(k, [0, ln.strip(), ln.rstrip().endswith((".", "!", "?")), []])
+                    entry[0] += 1
+                    entry[3].append((idx, pos, u))
                 break
+
+    def _last_nonempty(unit):
+        for ln in reversed(unit["text"].split("\n")):
+            if ln.strip():
+                return ln
+        return ""
+
     out = []
-    for n, t, ends_sentence in seen.values():
-        if n >= min_units or (title_case_min_units is not None and n >= title_case_min_units and not ends_sentence):
+    for n, t, ends_sentence, openings in seen.values():
+        if n >= min_units:
+            out.append(t)
+            continue
+        if title_case_min_units is None or n < title_case_min_units or ends_sentence:
+            continue
+        # Header evidence for the lower floor (issue #175 / COS redirect):
+        # consecutive run of opening units, no body paragraph flowing in from
+        # the unit before the run, and substantial text below the line.
+        idxs = [idx for idx, _pos, _u in openings]
+        if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+            continue
+        if idxs[0] > 0:
+            prev_last = _last_nonempty(units[idxs[0] - 1])
+            if prev_last and not prev_last.rstrip().endswith((".", "!", "?")):
+                continue
+        substantial = False
+        for idx, pos, u in openings:
+            below = [ln for ln in u["text"].split("\n")[pos + 1:] if ln.strip()]
+            if below:
+                substantial = True
+        if substantial:
             out.append(t)
     return tuple(out)
 

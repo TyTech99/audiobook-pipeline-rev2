@@ -2146,3 +2146,67 @@ def test_title_case_running_header_never_becomes_script_segment():
         assert header not in seg["text"], (
             f"running header leaked into segment {seg['id']}: {seg['text']!r}"
         )
+
+
+def _script_segments(pages, title="Unfinished Victory"):
+    """normalize_pages + build_narrator_script for a single-chapter fixture; returns segments."""
+    from worker.prep.cleanup import normalize_pages
+
+    normalized, _notes = normalize_pages(pages, title=title)
+    chapters = [
+        {
+            "number": 1,
+            "title": "The Campaign",
+            "section": "chapter-1",
+            "start_page": 1,
+            "end_page": len(pages),
+            "pages": list(range(1, len(pages) + 1)),
+        },
+    ]
+    script = build_narrator_script(
+        "job-175", "pdf", "book.pdf", title, "Arthur Bryant",
+        "en", normalized, chapters,
+    )
+    return [seg for ch in script["chapters"] for seg in ch["segments"]]
+
+
+def test_two_page_verse_refrain_survives_as_segment():
+    """COS redirect on #175: the two-page title-case floor must not delete a
+    verse refrain. The refrain opens pages 2 and 3 and appears nowhere else;
+    the poem on page 1 ends mid-flow (no terminal punctuation), so body text
+    flows into the refrain -- that flow is evidence against a running header,
+    and the refrain must survive as script segments."""
+    refrain = "The rain fell all night long,"
+    pages = [
+        {"page": 1, "text": "The storm arrived before dawn\nThe wind came howling from the north\nThe clouds gathered over the moor", "images": 0},
+        {"page": 2, "text": refrain + "\nThe river carried lanterns past\nThe mill wheels turned all day\n", "images": 0},
+        {"page": 3, "text": refrain + "\nThe bridge held only water\nThe road remembered every step\n", "images": 0},
+        {"page": 4, "text": "Then morning came, and the water was still.\n", "images": 0},
+    ]
+    segments = _script_segments(pages)
+    refrain_segments = [seg for seg in segments if refrain in seg["text"]]
+    assert refrain_segments, (
+        f"the two-page verse refrain was deleted; it must survive as segments "
+        f"(segments: {[seg['text'] for seg in segments]})"
+    )
+
+
+def test_two_page_section_title_survives_as_segment():
+    """COS redirect on #175: the two-page title-case floor must not delete an
+    in-chapter section title. The section title opens pages 2 and 3 and
+    appears nowhere else; the list on page 1 ends with a colon, so body text
+    flows into the section title -- that flow is evidence against a running
+    header, and the title must survive as script segments."""
+    section = "The Years of Waiting"
+    pages = [
+        {"page": 1, "text": "The treaty set three deadlines for the withdrawal:\n", "images": 0},
+        {"page": 2, "text": section + "\nThe first deadline passed without incident and the second arrived in the autumn\nThe garrison withdrew on schedule\n", "images": 0},
+        {"page": 3, "text": section + "\nThe third deadline was met without dispute and the commission closed its file\n", "images": 0},
+        {"page": 4, "text": "The withdrawal was complete by the following spring.\n", "images": 0},
+    ]
+    segments = _script_segments(pages)
+    title_segments = [seg for seg in segments if section in seg["text"]]
+    assert title_segments, (
+        f"the two-page section title was deleted; it must survive as segments "
+        f"(segments: {[seg['text'] for seg in segments]})"
+    )
