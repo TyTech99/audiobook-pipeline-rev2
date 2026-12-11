@@ -104,8 +104,6 @@ packaging:
       cbr: true
   cover_art:
     required: false
-    min_size: 600
-    max_size: 1400
     format: "jpeg"
 
 image:
