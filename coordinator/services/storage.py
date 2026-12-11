@@ -25,11 +25,22 @@ MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024
 MIN_EXPIRES_IN = 60
 MAX_EXPIRES_IN = 3600
 
+# The three job-scoped prefix trees in the bucket (#124 object layout).
+_SUBMISSIONS = "submissions"
+_PACKAGES = "packages"
+_AUDIO = "audio"
+
 # Job-type -> allowed prefixes (relative to the bucket).
 _PREFIXES = {
-    "prep": ("submissions", "packages"),
-    "convert": ("packages", "audio"),
+    "prep": (_SUBMISSIONS, _PACKAGES),
+    "convert": (_PACKAGES, _AUDIO),
 }
+
+# Job-type -> the tree the job publishes into: prep writes the package
+# bundle, convert writes the rendered audio. Queue-message prefixes are built
+# by output_prefix() below from this table — never from a literal at the call
+# site — so jobs.py, the reaper and the presign containment rule agree.
+_OUTPUT_TREE = {"prep": _PACKAGES, "convert": _AUDIO}
 
 
 def allowed_prefixes(job_type: str, job_id: str) -> list[str]:
@@ -37,6 +48,48 @@ def allowed_prefixes(job_type: str, job_id: str) -> list[str]:
     if not prefixes:
         raise ApiError(400, "invalid_job_type", f"unknown job type '{job_type}'")
     return [f"{prefix}/{job_id}/" for prefix in prefixes]
+
+
+def s3_configured(settings: Settings | None) -> bool:
+    """True when the coordinator has a storage association (endpoint + bucket).
+
+    Both are required: an endpoint without a bucket cannot address an object,
+    and a bucket without an endpoint is not usable. Anything else keeps the
+    agreed local-file fallback.
+    """
+    return bool(settings is not None and settings.s3_endpoint and settings.s3_bucket)
+
+
+def output_prefix(settings: Settings | None, job_type: str, job_id) -> str:
+    """The output prefix a queue message gives a worker (#124).
+
+    The job-scoped prefix is the same one the coordinator already enforces at
+    presign and completion time — prep publishes `packages/{job_id}/`,
+    convert publishes `audio/{job_id}/`. Which scheme fronts it is a property
+    of the configured backend, not of the caller:
+
+    - S3 configured (endpoint + bucket): `s3://{bucket}/{tree}/{job_id}/`, so
+      both hosts address the same object store instead of their own scratch
+      disks.
+    - Otherwise: `file://{STORAGE_ROOT}/{tree}/{job_id}/`, the agreed local
+      fallback, unchanged in shape.
+
+    A half-configured association (endpoint or bucket, not both) raises
+    instead of quietly falling back: a job published to a worker's scratch
+    disk is unreachable from the other host.
+    """
+    tree = _OUTPUT_TREE.get(job_type)
+    if tree is None:
+        raise ApiError(400, "invalid_job_type", f"unknown job type '{job_type}'")
+    if s3_configured(settings):
+        return f"s3://{settings.s3_bucket}/{tree}/{job_id}/"
+    if settings is not None and (settings.s3_endpoint or settings.s3_bucket):
+        raise ApiError(
+            503,
+            "storage_disabled",
+            "S3 is partially configured: endpoint and bucket must both be set",
+        )
+    return f"file://{storage_root()}/{tree}/{job_id}/"
 
 
 def _client(settings: Settings):

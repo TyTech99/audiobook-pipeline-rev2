@@ -5,8 +5,10 @@ requirement 6). The installer-facing step-by-step is `deploy/setup.md`; it
 points here instead of restating this contract.
 
 Every claim below is grounded in the code at commit `f7d45be` (origin/main,
-2026-12-10). Where the code diverges from the desired contract, the divergence
-is flagged inline and collected in [Known defects and contradictions](#known-defects-and-contradictions-with-177).
+2026-12-10), with the queue-message prefix paragraph updated by the first
+#124 implementation slice. Where the code diverges from the desired contract,
+the divergence is flagged inline and collected in
+[Known defects and contradictions](#known-defects-and-contradictions-with-177).
 
 ## The S3 seam: what the product consumes, what it never creates
 
@@ -86,14 +88,19 @@ The coordinator enforces containment on both ends:
    (`coordinator/services/jobs.py:63-80`, rule applied at
    `coordinator/services/jobs.py:76-79`).
 
-Note the queue-message side: the coordinator today always constructs the
-`output_prefix` of a queue message as a **local** `file://` URL
-(`coordinator/services/jobs.py:356-363` for submit,
-`coordinator/services/jobs.py:661-668` and `:684-690` for retries,
-`coordinator/services/reaper.py:108-130` for reaper re-queues). The
-`s3://` path is exercised when a job row already carries an `s3://` URL
-(`coordinator/services/jobs.py:54, 70-80`) — see
-[contradiction 4](#contradictions-with-177-beyond-the-two-known-defects).
+Note the queue-message side (updated by the first #124 implementation slice):
+every queue message builds its `output_prefix` through one builder,
+`storage.output_prefix(settings, job_type, job_id)`
+(`coordinator/services/storage.py`), called from submit
+(`coordinator/services/jobs.py`, `submit_job`), the retry path
+(`fail_job`) and the reaper's rebuilt message
+(`coordinator/services/reaper.py`, `_message_from_row`). With an endpoint and
+bucket configured the prefix is `s3://{bucket}/{packages|audio}/{job_id}/`;
+otherwise it stays the local `file://{STORAGE_ROOT}/...` fallback. The tree
+comes from the same table `allowed_prefixes()` uses, so the queue message
+cannot drift from the presign and completion containment rules. A job row
+that already carries an `s3://` URL keeps resolving through the same
+prefixes (`coordinator/services/jobs.py:54, 70-80`).
 
 ## The presigned URL flow
 
@@ -147,12 +154,14 @@ S3 remains the documented primary.
 
 What the code does today:
 
-1. There is **no opt-in switch**. The coordinator constructs queue-message
-   `output_prefix` as `file://{STORAGE_ROOT}/{subdir}/{job_id}/`
-   unconditionally — `STORAGE_ROOT` defaults to `/var/lib/audiobook`
-   (`coordinator/services/jobs.py:24-25, 356-363`; same construction in
-   `coordinator/services/reaper.py:108-130`). Nothing in the code asks an
-   installer to agree to local mode, and nothing refuses to run without S3.
+1. There is **no opt-in switch**. Local mode is selected implicitly: when no
+   endpoint/bucket pair is configured the builder falls back to
+   `file://{STORAGE_ROOT}/{tree}/{job_id}/` (`STORAGE_ROOT` defaults to
+   `/var/lib/audiobook`), and a half-configured association (endpoint or
+   bucket, not both) raises `503 storage_disabled` rather than falling back
+   (`storage.output_prefix()` in `coordinator/services/storage.py`). Nothing
+   in the code asks an installer to agree to local mode, and nothing refuses
+   to run without S3.
 2. The worker side has no production local backend: `LocalBackend` is a
    test-only fake (`worker/common/storage_backend.py:116-121`), and
    `download_bytes` serves `file://` and absolute paths only when a URL
@@ -277,15 +286,14 @@ the YAML (and the CLI never collects bucket/region/credentials at all:
    (`deploy/examples/coordinator.example.yaml:30-32`,
    `cli/_flows/config.py:44`) — no bucket, credentials, or region anywhere in
    `cli/`.
-4. **Queue messages are always `file://`.** #177 requirement 4: "Coordinator
-   emits `s3://` output when S3 is configured (workers use presigned URLs);
-   `file://` only in the agreed fallback." The coordinator constructs
-   `output_prefix` as `file://` unconditionally at every queue-message site
-   (`coordinator/services/jobs.py:363, 668, 690`;
-   `coordinator/services/reaper.py:115, 130`). There is no code path that
-   emits an `s3://` `output_prefix` from a queue message; the `s3://` flow
-   engages only when a job row already carries an `s3://` URL
-   (`coordinator/services/jobs.py:70-80`).
+4. **Queue messages are always `file://`** — *partially resolved*. #177
+   requirement 4 wants `s3://` output when S3 is configured. The first #124
+   implementation slice routes all five queue-message sites through
+   `storage.output_prefix()`, so a queue message now carries
+   `s3://{bucket}/{tree}/{job_id}/` when endpoint and bucket are configured.
+   The worker side still ignores the message's `output_prefix` and derives
+   its own local path from settings (`worker/prep/worker.py`,
+   `worker/tts/worker.py`), so consuming it remains #124 P3 work.
 5. **No download checksum verification.** #177 requirement 5 asks for
    checksum verification on artifact fetch. No checksum/ETag verification
    exists in the storage or artifact paths at this commit (grep for
