@@ -196,10 +196,22 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, work
                                    shutil.copy2(src, dst)),
     )
     monkeypatch.setattr(run, "get_audio_duration", lambda path: 1.0)
-    monkeypatch.setattr(
-        run, "prompt_leak_check",
-        lambda path: {"leaked": False, "phrases_found": [], "transcript_excerpt": ""},
-    )
+    # Post-#204 leak gate: `prompt_leak_check` is gone; the gates now call
+    # `transcribe` (whisper I/O) and judge with the pure leak_gate module.
+    # Stub the transcription seam so the real gate_audio/gate_credit run
+    # without whisper. Chapter and retail audio are judged with the FULL
+    # needle set (title/author included), so their fake transcript narrates
+    # none of them; the opening credits are judged without the identity
+    # needles but judge_credit requires the title/author to be heard, so
+    # that one reads them ("Test Book" by "Test Author").
+    def fake_transcribe(path):
+        text = "Test Book, by Test Author." if pathlib.Path(path).name == "opening.wav" else (
+            "This is the narrated story of the quiet morning. "
+            "The sun rose over the hills and the day began gently."
+        )
+        return {"text": text, "seconds_checked": 0.0, "engine": "fake"}
+
+    monkeypatch.setattr(run, "transcribe", fake_transcribe)
     return output_dir
 
 
