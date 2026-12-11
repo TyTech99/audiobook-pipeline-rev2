@@ -153,17 +153,10 @@ def mastering_filter() -> str:
 
 
 # CosyVoice 3 outputs 24 kHz mono; we master to 44.1 kHz for packaging.
-TTS_SAMPLE_RATE = 24000
 PACK_SAMPLE_RATE = 44100
 MP3_BITRATE = "192k"
 AAC_BITRATE = "96k"
-MAX_CHARS_PER_TTS = 300  # keep individual TTS calls short for quality
 RETAIL_SAMPLE_SECONDS = 60  # iteration convention (Ty, 2026-11-22): 60s samples
-
-# Pinned CosyVoice 3 weights (Apache-2.0). The revision is part of the
-# recipe's reproducibility contract: same input + same recipe = same model.
-COSYVOICE_REPO = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
-COSYVOICE_REVISION = "29e01c4e8d000f4bcd70751be16fa94bf3d85a18"
 
 # inference_instruct2 format (model card usage): the Qwen system prompt,
 # a natural-language delivery direction, and the end-of-prompt token.
@@ -181,7 +174,64 @@ DEFAULT_SEED = 1234
 # ---------------------------------------------------------------------------
 
 
-def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_TTS) -> list[str]:
+def _declared_tts() -> dict[str, Any]:
+    return MANIFEST.get("tts") or {}
+
+
+def declared_chunk_size() -> int:
+    """Characters per TTS call, from recipe.yaml tts.chunk_size (#181)."""
+    return int(_declared_tts()["chunk_size"])
+
+
+def declared_seed() -> int:
+    """Fixed per-call seed, from recipe.yaml tts.seed (#181)."""
+    return int(_declared_tts()["seed"])
+
+
+def declared_sample_rate() -> int:
+    """Native TTS output rate, from recipe.yaml tts.sample_rate (#181)."""
+    return int(_declared_tts()["sample_rate"])
+
+
+def declared_model_repo() -> str:
+    return str((MANIFEST.get("model") or {})["repo"])
+
+
+def declared_model_revision() -> str:
+    return str((MANIFEST.get("model") or {})["revision"])
+
+
+def cover_bounds() -> tuple[int, int]:
+    """Declared cover-art size bounds from recipe.yaml packaging.cover_art.
+
+    #181: a cover outside these bounds was embedded silently before.
+    """
+    cover = ((MANIFEST.get("packaging") or {}).get("cover_art") or {})
+    return int(cover["min_size"]), int(cover["max_size"])
+
+
+def cover_dimensions(path: pathlib.Path) -> tuple[int, int]:
+    """Read the cover image's pixel dimensions with ffprobe."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    width, height = result.stdout.strip().split("x")[:2]
+    return int(width), int(height)
+
+
+def validate_cover_bounds(path: pathlib.Path) -> None:
+    minimum, maximum = cover_bounds()
+    width, height = cover_dimensions(path)
+    if not (minimum <= width <= maximum and minimum <= height <= maximum):
+        raise ValueError(
+            f"cover {path} is {width}x{height}, outside the declared "
+            f"{minimum}x{minimum}..{maximum}x{maximum} bounds"
+        )
+
+
+def chunk_text(text: str, max_chars: int | None = None) -> list[str]:
     """Split text into chunks at sentence boundaries, respecting max_chars.
 
     If a single sentence exceeds max_chars, split at word boundaries.
@@ -191,6 +241,8 @@ def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_TTS) -> list[str]:
     text = text.strip()
     if not text:
         return []
+    if max_chars is None:
+        max_chars = declared_chunk_size()
     if len(text) <= max_chars:
         return [text]
 
@@ -265,16 +317,26 @@ def first_annotation_mismatch(source_text: str, annotated_text: str) -> str | No
     return None
 
 
+def declared_style_prompt(style: str) -> str:
+    """The declared j2 path for a style (recipe.yaml styles[].prompt)."""
+    for entry in MANIFEST.get("styles", []):
+        if entry.get("name") == style:
+            return str(entry["prompt"])
+    return ""
+
+
 def style_base(style: str) -> str:
     """The raw performance-style delivery direction (styles/*.j2).
 
     The instruct2 wrapping is done by the system annotation layer
     (compose_instruct) per the engine's declared instruct format — the
-    recipe no longer wraps it itself (#112).
+    recipe no longer wraps it itself (#112). The path comes from the
+    declared styles[].prompt, not from the style name (#181).
     """
-    path = STYLES_DIR / f"{style}.j2"
-    if not path.exists():
-        path = STYLES_DIR / "neutral.j2"
+    path_text = declared_style_prompt(style) or declared_style_prompt("neutral")
+    if not path_text:
+        raise ValueError(f"recipe.yaml declares no styles[].prompt for style {style!r}")
+    path = RECIPE_DIR / path_text
     return " ".join(line.strip() for line in path.read_text().splitlines() if line.strip())
 
 
@@ -327,10 +389,15 @@ def parallel_workers() -> int:
     chapters in flight; chunks run serially inside each chain. Ty's call
     stands on the measured data; RECIPE_PARALLEL overrides.
     """
+    declared = ((MANIFEST.get("tts") or {}).get("engine_flags") or {}).get("parallel_workers", 2)
     try:
-        return max(1, int(os.environ.get("RECIPE_PARALLEL", "2")))
+        default = int(declared)
+    except (TypeError, ValueError):
+        default = 2
+    try:
+        return max(1, int(os.environ.get("RECIPE_PARALLEL", str(default))))
     except ValueError:
-        return 2
+        return max(1, default)
 
 
 def chapter_filename(chapter_number: int) -> str:
@@ -373,6 +440,7 @@ def build_m4b_from_wav(
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path)]
     has_cover = bool(cover_path and cover_path.exists())
     if has_cover:
+        validate_cover_bounds(cover_path)
         cmd += ["-i", str(cover_path)]
     if chapters:
         chapter_file = m4b_path.with_suffix(".chapters")
@@ -1107,13 +1175,15 @@ def resolve_model_dir() -> str:
         return model_dir
     from huggingface_hub import snapshot_download
 
+    repo = declared_model_repo()
+    revision = declared_model_revision()
     log.info(
         "Resolving CosyVoice 3 weights %s@%s...",
-        COSYVOICE_REPO,
-        COSYVOICE_REVISION[:12],
+        repo,
+        revision[:12],
     )
     start = time.time()
-    model_dir = snapshot_download(COSYVOICE_REPO, revision=COSYVOICE_REVISION)
+    model_dir = snapshot_download(repo, revision=revision)
     log.info("Weights ready in %.1fs", time.time() - start)
     return model_dir
 
@@ -1138,7 +1208,7 @@ def load_tts(model_dir: str, flags: dict[str, bool]):
     log.info(
         "CosyVoice 3 loaded in %.1fs (sample_rate=%d)",
         time.time() - start,
-        int(getattr(model, "sample_rate", TTS_SAMPLE_RATE)),
+        int(getattr(model, "sample_rate", declared_sample_rate())),
     )
     return model
 
@@ -1393,7 +1463,7 @@ def generate_chunk(model, text: str, output_wav: pathlib.Path, instruct: str, se
     torchaudio.save(
         str(output_wav),
         wav.unsqueeze(0),
-        int(getattr(model, "sample_rate", TTS_SAMPLE_RATE)),
+        int(getattr(model, "sample_rate", declared_sample_rate())),
     )
 
 
@@ -1738,7 +1808,7 @@ def main() -> int:
         cover_env = os.environ.get("COVER_ART", "")
         if cover_env and pathlib.Path(cover_env).exists():
             cover_path = pathlib.Path(cover_env)
-    seed = int(os.environ.get("RECIPE_SEED", str(DEFAULT_SEED)))
+    seed = int(os.environ.get("RECIPE_SEED", str(declared_seed())))
     flags = engine_flags()
     n_parallel = parallel_workers()
 
@@ -2189,8 +2259,8 @@ def main() -> int:
         "m4b_packaging": packaging,
         "engine": {
             "name": "cosyvoice3",
-            "model_repo": COSYVOICE_REPO,
-            "model_revision": COSYVOICE_REVISION,
+            "model_repo": declared_model_repo(),
+            "model_revision": declared_model_revision(),
             "mode": synthesis_mode(),
             "voice": _declared_voice,
             "seed": seed,

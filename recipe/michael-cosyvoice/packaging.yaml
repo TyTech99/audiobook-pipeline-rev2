@@ -16,7 +16,6 @@ formats:
     cover_art:
       embed: true
       format: "jpeg"
-      max_size: 1400
     metadata:
       title: "{{ title }}"
       artist: "{{ author }}"
