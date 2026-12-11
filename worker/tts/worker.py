@@ -24,6 +24,7 @@ from worker.common.storage import (
     put_presigned,
     upload_dir,
 )
+from worker.tts.output_validator import validate_audiobook_output
 
 logger = logging.getLogger("worker.tts")
 
@@ -530,6 +531,16 @@ class TTSWorker:
             self.check_cancelled(job_id)
             if code != 0:
                 raise RuntimeError(f"Recipe container exited {code}")
+
+            # Packaging gate (#185): the container the recipe shipped is
+            # read back here, before upload and before /complete — a file
+            # whose stik/chapters/brand do not match the docs fails the
+            # job instead of reaching the coordinator as a success.
+            packaging_errors = validate_audiobook_output(str(output_dir))
+            if packaging_errors:
+                raise RuntimeError(
+                    "packaging validation failed: " + "; ".join(packaging_errors)
+                )
 
             root = storage_root
             bucket = (

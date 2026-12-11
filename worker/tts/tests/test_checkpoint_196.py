@@ -17,10 +17,48 @@ retry can read it).
 import json
 import pathlib
 import struct
+import sys
 
 import pytest
 
-from worker.tts.worker import RecipeRunner, TTSWorker
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "recipe"))
+
+from common import mp4  # noqa: E402
+from worker.tts.worker import RecipeRunner, TTSWorker  # noqa: E402
+
+
+def _box(type_: bytes, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return struct.pack(">I", 8 + len(body)) + type_ + body
+
+
+def _full_box(type_: bytes, body: bytes = b"") -> bytes:
+    return _box(type_, b"\x00\x00\x00\x00" + body)
+
+
+def synthetic_m4b(titles: tuple[str, ...] = ("Opening Credits", "Chapter One")) -> bytes:
+    """A container the worker's packaging gate accepts (#185).
+
+    The pre-#185 stub wrote ftyp plus a stray top-level stik, which the gate
+    now (correctly) rejects: the flag was invisible to players. Built with
+    the shared box writer so it stays the shape the recipe ships.
+    """
+    ftyp = _box(b"ftyp", b"M4B " + b"\x00\x00\x00\x00" + b"M4B ")
+    mvhd = _full_box(
+        b"mvhd", b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 6000)
+    )
+    chpl = mp4.chpl_payload(
+        [{"start_ms": i * 2000, "title": title} for i, title in enumerate(titles)]
+    )
+    hdlr = _full_box(b"hdlr", b"\x00" * 4 + b"text" + b"\x00" * 12)
+    stsz = _full_box(b"stsz", struct.pack(">I", 0) + struct.pack(">I", len(titles)))
+    trak = _box(b"trak", _box(b"mdia", hdlr, _box(b"minf", _box(b"stbl", stsz))))
+    meta_hdlr = bytes.fromhex(
+        "0000002168646c72" "00000000" "00000000" "6d646972" "6170706c"
+        "00000000" "00000000" "00"
+    )
+    udta = _box(b"udta", _full_box(b"meta", meta_hdlr + _box(b"ilst", mp4.stik_entry(2))))
+    return ftyp + _box(b"moov", mvhd, chpl, trak, udta) + _box(b"mdat", b"\x00" * 32)
 
 
 class FakeRedis:
@@ -95,10 +133,7 @@ class CheckpointRunner(RecipeRunner):
 
         (out / "m4b").mkdir(parents=True, exist_ok=True)
         (out / "mp3").mkdir(parents=True, exist_ok=True)
-        ftyp_size = struct.pack(">I", 24)
-        ftyp = ftyp_size + b"ftyp" + b"M4B " + b"\x00\x00\x00\x00" + b"M4A isommp42"
-        stik = struct.pack(">I", 8) + b"stik" + struct.pack(">I", 2)
-        (out / "m4b" / "audiobook.m4b").write_bytes(ftyp + stik)
+        (out / "m4b" / "audiobook.m4b").write_bytes(synthetic_m4b())
         for name in ("opening-credits.mp3", "chapter-001.mp3", "closing-credits.mp3", "retail-sample.mp3"):
             (out / "mp3" / name).write_bytes(b"fake mp3")
         (out / "metadata.json").write_text(json.dumps({"job_id": "test"}))

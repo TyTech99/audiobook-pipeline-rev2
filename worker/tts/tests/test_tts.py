@@ -9,8 +9,64 @@ import tempfile
 import httpx
 import pytest
 
-from worker.tts.output_validator import validate_audiobook_output
-from worker.tts.worker import RecipeRunner, TTSWorker
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "recipe"))
+
+from common import mp4  # noqa: E402
+from worker.tts.output_validator import validate_audiobook_output  # noqa: E402
+from worker.tts.worker import RecipeRunner, TTSWorker  # noqa: E402
+
+
+def _box(type_: bytes, *parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return struct.pack(">I", 8 + len(body)) + type_ + body
+
+
+def _full_box(type_: bytes, body: bytes = b"") -> bytes:
+    return _box(type_, b"\x00\x00\x00\x00" + body)
+
+
+def synthetic_m4b(
+    titles: tuple[str, ...] = ("Opening Credits", "Chapter One"),
+    *,
+    brand: bytes = b"M4B ",
+    stik: int | None = 2,
+    with_chpl: bool = True,
+    with_track: bool = True,
+    seconds: int = 6,
+) -> bytes:
+    """A structurally real M4B for validator tests — no ffmpeg needed.
+
+    Same box shape the recipe ships: ftyp brand, mvhd duration, a Nero
+    chpl marker list, a QuickTime chapter text track, and stik inside
+    moov/udta/meta/ilst.
+    """
+    ftyp = _box(b"ftyp", brand + b"\x00\x00\x00\x00" + brand)
+    mvhd = _full_box(
+        b"mvhd", b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", seconds * 1000)
+    )
+    parts = [mvhd]
+    if with_chpl:
+        parts.append(
+            mp4.chpl_payload(
+                [{"start_ms": i * 2000, "title": title} for i, title in enumerate(titles)]
+            )
+        )
+    if with_track:
+        hdlr = _full_box(b"hdlr", b"\x00" * 4 + b"text" + b"\x00" * 12)
+        stsz = _full_box(b"stsz", struct.pack(">I", 0) + struct.pack(">I", len(titles)))
+        parts.append(_box(b"trak", _box(b"mdia", hdlr, _box(b"minf", _box(b"stbl", stsz)))))
+    entries = [_box(b"\xa9nam", struct.pack(">I", 21) + b"data" + struct.pack(">I", 1) + b"\x00" * 4 + b"Synthetic")]
+    if stik is not None:
+        entries.append(mp4.stik_entry(stik))
+    meta_hdlr = bytes.fromhex(
+        "0000002168646c72" "00000000" "00000000" "6d646972" "6170706c"
+        "00000000" "00000000" "00"
+    )
+    udta = _box(b"udta", _full_box(b"meta", meta_hdlr + _box(b"ilst", *entries)))
+    parts.append(udta)
+    return ftyp + _box(b"moov", *parts) + _box(b"mdat", b"\x00" * 32)
 
 
 class StubRunner(RecipeRunner):
@@ -44,24 +100,15 @@ class StubRunner(RecipeRunner):
         return 0
 
     def _make_fake_m4b(self) -> bytes:
-        """Create a minimal M4B-like file with ftyp and stik atoms."""
-        ftyp_size = struct.pack(">I", 24)
-        ftyp = ftyp_size + b"ftyp" + b"M4B " + b"\x00\x00\x00\x00" + b"M4A isommp42"
-        stik_size = struct.pack(">I", 8)
-        stik = stik_size + b"stik" + struct.pack(">I", 2)
-        return ftyp + stik
+        """A container the validator accepts: parsed, not byte-scanned."""
+        return synthetic_m4b()
 
 
 def test_validate_audiobook_output_valid(tmp_path):
     (tmp_path / "m4b").mkdir()
     (tmp_path / "mp3").mkdir()
 
-    ftyp_size = struct.pack(">I", 24)
-    ftyp = ftyp_size + b"ftyp" + b"M4B " + b"\x00\x00\x00\x00" + b"M4A isommp42"
-    stik_size = struct.pack(">I", 8)
-    stik = stik_size + b"stik" + struct.pack(">I", 2)
-    m4b_data = ftyp + stik
-    (tmp_path / "m4b" / "audiobook.m4b").write_bytes(m4b_data)
+    (tmp_path / "m4b" / "audiobook.m4b").write_bytes(synthetic_m4b())
     (tmp_path / "mp3" / "opening-credits.mp3").write_bytes(b"mp3")
     (tmp_path / "mp3" / "chapter-001.mp3").write_bytes(b"mp3")
     (tmp_path / "mp3" / "closing-credits.mp3").write_bytes(b"mp3")
@@ -181,13 +228,10 @@ def test_tts_worker_process_job(tmp_path):
     out = pathlib.Path(output_prefix)
     m4b_path = out / "m4b" / "audiobook.m4b"
     assert m4b_path.exists()
-    m4b_data = m4b_path.read_bytes()
-    assert m4b_data[4:8] == b"ftyp"
-    assert m4b_data[8:12] == b"M4B "
-    assert b"stik" in m4b_data
-    stik_idx = m4b_data.find(b"stik")
-    stik_value = struct.unpack(">I", m4b_data[stik_idx + 4 : stik_idx + 8])[0]
-    assert stik_value == 2
+    reported = mp4.report(m4b_path.read_bytes())
+    assert reported["major_brand"] == "M4B "
+    assert reported["stik"] == 2
+    assert reported["chapters"] == [(0.0, "Opening Credits"), (2.0, "Chapter One")]
 
     assert (out / "mp3" / "chapter-001.mp3").exists()
     assert (out / "mp3" / "opening-credits.mp3").exists()
@@ -497,3 +541,111 @@ def test_docker_runner_cancels_container_promptly(monkeypatch):
         runner.run("img", "in", "out", {}, cancel_check=cancel_check)
     assert container.killed
     assert container.removed
+
+
+def test_validate_rejects_a_stik_appended_after_mdat(tmp_path):
+    """The old shape: 12 bytes after mdat whose size field claims 8 (#185)."""
+    (tmp_path / "m4b").mkdir()
+    (tmp_path / "mp3").mkdir()
+    for name in ("chapter-001.mp3", "opening-credits.mp3", "closing-credits.mp3", "retail-sample.mp3"):
+        (tmp_path / "mp3" / name).write_bytes(b"mp3")
+    (tmp_path / "metadata.json").write_text("{}")
+    (tmp_path / "qc-report.json").write_text("{}")
+    old_patch = struct.pack(">I", 8) + b"stik" + struct.pack(">I", 2)
+    (tmp_path / "m4b" / "audiobook.m4b").write_bytes(synthetic_m4b(stik=None) + old_patch)
+
+    errors = validate_audiobook_output(str(tmp_path))
+    assert any("stik" in error for error in errors)
+
+
+def test_validate_rejects_missing_nero_chapters(tmp_path):
+    (tmp_path / "m4b").mkdir()
+    (tmp_path / "mp3").mkdir()
+    for name in ("chapter-001.mp3", "opening-credits.mp3", "closing-credits.mp3", "retail-sample.mp3"):
+        (tmp_path / "mp3" / name).write_bytes(b"mp3")
+    (tmp_path / "metadata.json").write_text("{}")
+    (tmp_path / "qc-report.json").write_text("{}")
+    (tmp_path / "m4b" / "audiobook.m4b").write_bytes(synthetic_m4b(with_chpl=False))
+
+    errors = validate_audiobook_output(str(tmp_path))
+    assert any("chpl" in error for error in errors)
+
+
+def test_validate_rejects_a_wrong_stik_value(tmp_path):
+    (tmp_path / "m4b").mkdir()
+    (tmp_path / "mp3").mkdir()
+    for name in ("chapter-001.mp3", "opening-credits.mp3", "closing-credits.mp3", "retail-sample.mp3"):
+        (tmp_path / "mp3" / name).write_bytes(b"mp3")
+    (tmp_path / "metadata.json").write_text("{}")
+    (tmp_path / "qc-report.json").write_text("{}")
+    (tmp_path / "m4b" / "audiobook.m4b").write_bytes(synthetic_m4b(stik=1))
+
+    errors = validate_audiobook_output(str(tmp_path))
+    assert any("expected 2" in error for error in errors)
+
+
+class _FakeRedis:
+    def exists(self, key):
+        return 0
+
+    def blmove(self, src, dst, timeout=30, src_end=None, dst_end=None):
+        return None
+
+    def hset(self, name, key, value):
+        return 1
+
+    def hdel(self, name, key):
+        return 1
+
+    def lrem(self, name, count, value):
+        return 0
+
+    def delete(self, name):
+        return 1
+
+
+class _FakeHttp:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.calls.append({"url": url, "json": json})
+        return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+    def delete(self, url, headers=None):
+        return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+
+class BrokenPackagingRunner(StubRunner):
+    """Writes output whose M4B fails validation: no stik, no chapters."""
+
+    def _make_fake_m4b(self) -> bytes:
+        return synthetic_m4b(stik=None, with_chpl=False, with_track=False)
+
+
+def test_process_job_fails_the_job_when_packaging_is_invalid(tmp_path):
+    """#185: a container the docs describe wrong must never complete."""
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "script.json").write_text("{}")
+
+    http = _FakeHttp()
+    settings = {
+        "node_id": "test-node",
+        "coordinator_url": "http://coordinator:8000/api/v1",
+        "api_key": "key",
+        "redis_host": "localhost",
+        "redis_port": 6379,
+        "output_prefix": str(tmp_path / "out") + "/",
+        "storage_root": str(tmp_path),
+    }
+    worker = TTSWorker(settings, runner=BrokenPackagingRunner(), http=http, redis_client=_FakeRedis())
+    job = {
+        "job_id": "bad-packaging-job",
+        "package_url": "file://" + str(input_dir) + "/",
+        "voice_recipe": {"name": "test", "version": "1.0", "image": "test-recipe:latest"},
+    }
+
+    with pytest.raises(RuntimeError, match="packaging validation failed"):
+        worker.process_job(job)
+    assert not any("complete" in call["url"] for call in http.calls)
