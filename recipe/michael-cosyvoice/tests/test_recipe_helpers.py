@@ -224,12 +224,12 @@ def test_mastering_chain_reads_yaml():
 
 
 def test_mastering_target_lufs_from_yaml():
-    assert run.mastering_target_lufs() == -16.0
+    assert run.mastering_target_lufs() == -18.0
 
 
 def test_mastering_loudnorm_params_from_yaml():
     params = run.mastering_loudnorm_params()
-    assert params.get("I") == -16
+    assert params.get("I") == -18
     assert params.get("TP") == -3
     assert params.get("LRA") == 11
     assert params.get("linear") is True
@@ -237,7 +237,7 @@ def test_mastering_loudnorm_params_from_yaml():
 
 def test_mastering_filter_uses_yaml_values():
     af = run.mastering_filter()
-    assert "I=-16" in af
+    assert "I=-18" in af
     assert "TP=-3" in af
     assert "LRA=11" in af
     assert "linear=true" in af
