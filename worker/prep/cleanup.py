@@ -547,20 +547,36 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
 
     set_language("eng")
 
-    # Convert pages to units (the old pipeline's format)
+    # Convert pages to units (the old pipeline's format).
+    # geom carries the parser's per-line geometry (pdf_parser._page_line_geom:
+    # [{"x", "y", "size", "text"}, ...]) so header decisions can use font size
+    # and vertical position (COS ask A32 / issue #175). None on the pdftotext
+    # path, where header decisions fall back to text-shape evidence.
     units = []
     for p in pages:
         units.append({
             "pdf_page": p["page"],
             "half": None,
             "text": p["text"],
-            "geom": None,
+            "geom": p.get("geom"),
             "normalized": {},
         })
 
     # Build vocabulary and running headers from all units
     inline = vocabulary(units)
-    running = pageparts.running_lines(units, min_units=settings.running_header_min_pages, max_words=settings.running_header_max_words)
+    # Running header (#175, round 5): a repeated opening line is a header only
+    # when it persists over at least running_header_min_pages pages and every
+    # default check holds; type size is not a check (an OCR "size" is the
+    # tallest word box, not a point size). A check that cannot be evaluated
+    # keeps the line (unknown is not evidence).
+    running = pageparts.running_lines(
+        units,
+        min_units=settings.running_header_min_pages,
+        max_words=settings.running_header_max_words,
+        header_band_tolerance_pt=settings.header_band_tolerance_pt,
+        header_max_chars=settings.header_max_chars,
+        header_min_body_chars=settings.header_min_body_chars,
+    )
 
     notes = []
     normalized_pages = []

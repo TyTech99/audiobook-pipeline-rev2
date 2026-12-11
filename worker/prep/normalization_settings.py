@@ -36,13 +36,25 @@ class NormalizationSettings:
     mid_sentence_min_words: int = 6
 
     # Running header detection
-    # A line that opens at least this many pages is considered a running header.
+    # A line that opens at least this many pages, and passes the header checks
+    # below, is considered a running header (#175, round 5).
     running_header_min_pages: int = 3
     # Max words in a line to be considered a running header candidate.
     running_header_max_words: int = 12
     # Title similarity threshold (0-1) for header detection. A header line
     # that matches the book title above this ratio is removed.
     header_title_similarity: float = 0.9
+    # Header checks (#175, round 5): an opening line repeated on at least
+    # running_header_min_pages pages is stripped only when it is the first
+    # line of the text block, sits in the same vertical band on those pages,
+    # is at most header_max_chars characters, carries no sentence-final
+    # punctuation, and has at least header_min_body_chars characters of body
+    # below it. Type size is not a check: an OCR "size" is the tallest word
+    # box, not a point size, so it cannot separate a header from prose. A
+    # check that cannot be evaluated keeps the line: unknown is not evidence.
+    header_band_tolerance_pt: float = 12.0
+    header_max_chars: int = 60
+    header_min_body_chars: int = 120
 
     @classmethod
     def from_config(cls, config: dict) -> "NormalizationSettings":
@@ -57,6 +69,9 @@ class NormalizationSettings:
             running_header_min_pages=int(norm.get("running_header_min_pages", 3)),
             running_header_max_words=int(norm.get("running_header_max_words", 12)),
             header_title_similarity=float(norm.get("header_title_similarity", 0.9)),
+            header_band_tolerance_pt=float(norm.get("header_band_tolerance_pt", 12.0)),
+            header_max_chars=int(norm.get("header_max_chars", 60)),
+            header_min_body_chars=int(norm.get("header_min_body_chars", 120)),
         )
 
     def merge_job_overrides(self, overrides: dict) -> "NormalizationSettings":

@@ -96,12 +96,23 @@ normalization:
   # as mid-sentence (shorter lines are headings/titles).
   mid_sentence_min_words: 6
   # Running header detection
-  # A line opening at least this many pages is a running header candidate.
+  # A line opening at least this many pages, and passing the header checks
+  # below, is a running header candidate (#175, round 5).
   running_header_min_pages: 3
   # Max words in a running header line.
   running_header_max_words: 12
   # Title similarity (0-1) for header detection.
   header_title_similarity: 0.9
+  # Header checks (#175, round 5): a repeated opening line is stripped only
+  # when it is the first line of the text block, sits in the same vertical
+  # band (within this many points) on every page of the run, is at most
+  # header_max_chars characters, carries no sentence-final punctuation, and
+  # has at least header_min_body_chars characters of body below. Type size is
+  # not a check: an OCR "size" is the tallest word box, not a point size. A
+  # check that cannot be evaluated keeps the line.
+  header_band_tolerance_pt: 12.0
+  header_max_chars: 60
+  header_min_body_chars: 120
 
 epub:
   max_files: 1000

@@ -20,6 +20,50 @@ import fitz  # PyMuPDF
 logger = logging.getLogger(__name__)
 
 
+def _page_line_geom(page) -> list[dict] | None:
+    """Per-line geometry from PyMuPDF's dict extraction (COS ask A32, #175).
+
+    Returns a list parallel to the page's text lines: each entry is
+    ``{"x", "y", "size", "text"}`` — the line's left edge, top edge, the
+    largest span size on the line, and the line's text — or ``None`` when the
+    page has no extractable text layer. ``get_text("text")`` alone discards
+    font size and vertical position, which is exactly what separates a running
+    header (small, repeated top y-band) from body content (body size, body
+    block). Returns ``None`` on any extraction error so callers fall back to
+    the text-only path.
+    """
+    try:
+        d = page.get_text("dict")
+    except Exception:  # noqa: BLE001 - geometry is best-effort; never break parsing
+        return None
+    lines = []
+    for block in d.get("blocks", []):
+        if block.get("type") != 0:  # 0 = text block
+            continue
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            if not spans:
+                continue
+            text = "".join(s.get("text", "") for s in spans)
+            if not text.strip():
+                continue
+            xs = [s["bbox"][0] for s in spans if s.get("bbox")]
+            ys = [s["bbox"][1] for s in spans if s.get("bbox")]
+            sizes = [s.get("size", 0) for s in spans]
+            if not xs or not ys:
+                continue
+            lines.append({
+                "x": min(xs),
+                "y": min(ys),
+                "size": max(sizes) if sizes else 0,
+                "text": text,
+            })
+    if not lines:
+        return None
+    lines.sort(key=lambda ln: (ln["y"], ln["x"]))
+    return lines
+
+
 def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_callback=None, llm_client=None, language: str = "eng", ocr_settings=None, checkpoint_dir: str | None = None, start_page: int | None = None, end_page: int | None = None) -> dict:
     """Parse PDF bytes into a structured document representation.
 
@@ -98,6 +142,10 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
 
         page = doc[page_num]
         text = page.get_text("text").strip()
+        # COS ask A32 (#175): carry per-line geometry so normalize_pages can
+        # decide headers on font size and vertical position. get_text("text")
+        # alone throws both away; get_text("dict") gives spans with bbox+size.
+        geom = _page_line_geom(page) if text else None
         images = page.get_images(full=True)
         ocr_quality = None
         ocr_result = None
@@ -110,6 +158,13 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
 
             ocr_result = ocr.ocr_page(page, dpi=ocr_dpi, language=language)
             text = ocr_result["text"]
+            if text:
+                # COS ask A33 (#175): an OCR'd page carries no embedded text
+                # layer, so _page_line_geom has nothing to read. Its word boxes
+                # DO have position and size; ocr_page turns them into the same
+                # per-line geometry shape, so the header decision gets one
+                # code path for scanned and born-digital pages alike.
+                geom = ocr_result.get("geom")
 
             if text:
                 ocr_count += 1
@@ -166,6 +221,8 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
             "ocr_quality": ocr_quality,
             "cleanup": cleanup_record,
             "low_conf_words": (ocr_result or {}).get("low_conf_words", 0),
+            # COS ask A32 (#175): per-line geometry for header decisions.
+            "geom": geom,
         }
         pages.append(page_data)
 
@@ -220,7 +277,8 @@ def pages_to_units(pages: list[dict]) -> list[dict]:
       - pdf_page: 1-based page number
       - half: None (we don't split landscape pages yet)
       - text: the page text (layout preserved by PyMuPDF)
-      - geom: None (no line geometry from PyMuPDF text extraction)
+      - geom: the page's per-line geometry when the parser has it (embedded
+        text layer or OCR word boxes), else None
       - normalized: {}
 
     The old structure.py and pageparts.py work with units. They use
@@ -233,7 +291,7 @@ def pages_to_units(pages: list[dict]) -> list[dict]:
             "pdf_page": p["page"],
             "half": None,
             "text": p["text"],
-            "geom": None,
+            "geom": p.get("geom"),
             "normalized": {},
         })
     return units
