@@ -496,6 +496,17 @@ class PrepWorker:
                 page["action"] = action
                 page["reason"] = reason
             raw_pages = doc["pages"]
+            # Detect the heading blocks on RAW line structure, then remove
+            # them before normalization so no part of a multi-line heading
+            # survives into the EPUB body or script (#218 reopened).
+            from worker.prep.frontmatter import classify_frontmatter
+            from worker.prep.cleanup import strip_heading_lines
+
+            fm_sections = classify_frontmatter(raw_pages)
+            chapters = detect_chapters(raw_pages, fm_sections)
+            raw_pages, heading_notes = strip_heading_lines(raw_pages, chapters)
+            if heading_notes:
+                logger.info("Chapter heading blocks removed from source: %d", len(heading_notes))
 
             self.report_progress(job_id, {"stage": "normalizing", "percent": 45})
             # Normalize text: strip headers/footers, repair hyphenations, reconstruct paragraphs
@@ -564,24 +575,17 @@ class PrepWorker:
                 page["action"] = action
                 page["reason"] = reason
             raw_pages = doc["pages"]
+            from worker.prep.frontmatter import classify_frontmatter
+            from worker.prep.cleanup import strip_heading_lines
 
-        logger.info("Detecting chapters...")
+            fm_sections = classify_frontmatter(raw_pages)
+            chapters = detect_chapters(raw_pages, fm_sections)
+            raw_pages, heading_notes = strip_heading_lines(raw_pages, chapters)
+
         self.check_cancelled(job_id)
-        # On raw text: the normalized pages carry paragraphs, not lines.
-        # classify_frontmatter runs ONCE per job and feeds both chapter
-        # detection and the page ledger (issue #42).
-        from worker.prep.frontmatter import classify_frontmatter
-
-        fm_sections = classify_frontmatter(raw_pages)
-        chapters = detect_chapters(raw_pages, fm_sections)
-        # Chapter detection needs raw line structure; now that headings are
-        # known, strip them from the shipped text so the spoken header is not
-        # duplicated in the EPUB body and script segments (issue #218).
-        from worker.prep.cleanup import remove_chapter_headings
-
-        doc["pages"], heading_notes = remove_chapter_headings(doc["pages"], chapters)
-        if heading_notes:
-            logger.info("Chapter headings removed from body: %d", len(heading_notes))
+        # classify_frontmatter + detect_chapters ran on raw line structure in
+        # each format branch; the heading blocks are already stripped from
+        # raw_pages before normalization (issue #218 reopened).
         logger.info("Detected %d chapters", len(chapters))
         self.report_progress(job_id, {"stage": "chapters", "percent": 50, "total_chapters": len(chapters)})
         metadata = doc["metadata"]

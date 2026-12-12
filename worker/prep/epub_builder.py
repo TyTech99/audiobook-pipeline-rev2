@@ -9,6 +9,7 @@ uses epub:type.
 from __future__ import annotations
 
 import io
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
@@ -47,7 +48,8 @@ def build_epub(
 
 
 def _identifier(title: str, author: str) -> str:
-    return f"urn:uuid:{title.replace(' ', '-')}-{author.replace(' ', '-')}"
+    """A real UUID: a package identifier is not a rendering of metadata (#218)."""
+    return f"urn:uuid:{uuid.uuid4()}"
 
 
 def _container_xml() -> str:
