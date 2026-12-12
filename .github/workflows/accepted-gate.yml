@@ -1,9 +1,13 @@
 name: accepted-gate
 
-# Merge gate: this check is REQUIRED for main (branch protection).
-# It stays pending until a human applies the `accepted` label to the PR,
-# which reruns it (via workflow_run trigger below) and turns it green.
-# Bots may push branches and open PRs; only the label flips this.
+# Merge gate: REQUIRED check for main (branch protection).
+# Passes only when BOTH are true:
+#   1. the PR carries the `accepted` label, AND
+#   2. the most recent `labeled` event for that label was applied by
+#      TyTech99 (the human), not by a bot/app.
+# This closes the "a bot could label its own work" hole: GitHub Apps
+# (e.g. tytech99-hermes-bridge[bot]) can write labels, but the event log
+# records who did it, and the gate checks that.
 
 on:
   pull_request:
@@ -11,19 +15,35 @@ on:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 jobs:
   gate:
     name: human-accepted
     runs-on: ubuntu-latest
     steps:
-      - name: Require the accepted label
+      - name: Require the accepted label, applied by TyTech99
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
           LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
-          if echo "$LABELS" | grep -q '"accepted"'; then
-            echo "PR carries the accepted label. Gate passes."
-          else
-            echo "::error::This PR is not human-accepted. Ty must review the artifact and apply the 'accepted' label before merge."
+          if ! echo "$LABELS" | grep -q '"accepted"'; then
+            echo "::error::No 'accepted' label. Ty must review the artifact and apply it before merge."
             exit 1
           fi
+
+          # Newest 'labeled' event for the accepted label decides who accepted.
+          ACCEPTOR=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/issues/$PR/events?per_page=100" \
+            | jq -r '[.[] | select(.event=="labeled" and .label.name=="accepted")] | last | .actor.login // empty')
+
+          echo "accepted label applied by: ${ACCEPTOR:-<none found>}"
+          if [[ "$ACCEPTOR" != "TyTech99" ]]; then
+            echo "::error::The 'accepted' label was applied by '${ACCEPTOR:-unknown}', not by TyTech99. A bot/app cannot accept its own work."
+            exit 1
+          fi
+          echo "Human acceptance confirmed. Gate passes."
