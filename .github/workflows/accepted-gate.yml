@@ -1,0 +1,29 @@
+name: accepted-gate
+
+# Merge gate: this check is REQUIRED for main (branch protection).
+# It stays pending until a human applies the `accepted` label to the PR,
+# which reruns it (via workflow_run trigger below) and turns it green.
+# Bots may push branches and open PRs; only the label flips this.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: human-accepted
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the accepted label
+        env:
+          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if echo "$LABELS" | grep -q '"accepted"'; then
+            echo "PR carries the accepted label. Gate passes."
+          else
+            echo "::error::This PR is not human-accepted. Ty must review the artifact and apply the 'accepted' label before merge."
+            exit 1
+          fi
