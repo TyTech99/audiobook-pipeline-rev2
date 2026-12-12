@@ -92,6 +92,23 @@ def extract_cover_from_epub(data: bytes) -> bytes | None:
     return None
 
 
+def enhance_cover_legibility(cover_bytes: bytes) -> bytes:
+    """Lift crushed shadow detail so a scanned cover's title/author can be read.
+
+    Dark-on-dark print is common on older jackets (issue #218). A fixed gamma
+    curve lifts the shadows without changing any text; autocontrast is not
+    enough here because the white border dominates the histogram.
+    """
+    img = Image.open(io.BytesIO(cover_bytes))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    lut = [round(255 * ((i / 255) ** 0.45)) for i in range(256)]
+    enhanced = img.point(lut * 3)
+    buf = io.BytesIO()
+    enhanced.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
 def search_cover(title: str, author: str, http: httpx.Client | None = None) -> bytes | None:
     client = http or httpx.Client(timeout=15)
     try:
@@ -176,7 +193,7 @@ def get_cover(
         cover = None
 
     if cover:
-        return cover, "extracted"
+        return enhance_cover_legibility(cover), "extracted"
 
     cover = search_cover(title, author, http=http)
     if cover:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -10,11 +11,14 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
+from datetime import datetime, timezone
+from xml.etree import ElementTree as ET
 
 import httpx
 import redis
 
-from package_contract import build_manifest
+from package_contract import build_manifest, validate_package_files
 from worker.common.llm_client import llm_settings_from_mapping
 from worker.common.settings import flatten_worker_settings, job_output_prefix
 from worker.common.storage import (
@@ -34,6 +38,75 @@ from worker.prep.page_ledger import build_page_ledger, validate_page_ledger
 from worker.prep.pdf_parser import classify_page, detect_chapters, parse_pdf
 
 logger = logging.getLogger("worker.prep")
+
+UNKNOWN_TITLE = "Unknown Title"
+UNKNOWN_AUTHOR = "Unknown Author"
+
+
+def require_known_metadata(title: str, author: str) -> None:
+    """Fail loudly rather than publish placeholder title/author metadata (#218)."""
+    missing = []
+    if not title or not title.strip() or title.strip() == UNKNOWN_TITLE:
+        missing.append(UNKNOWN_TITLE)
+    if not author or not author.strip() or author.strip() == UNKNOWN_AUTHOR:
+        missing.append(UNKNOWN_AUTHOR)
+    if missing:
+        raise ValueError(
+            "Title/author extraction failed: " + ", ".join(missing)
+            + "; refusing to ship placeholder metadata"
+        )
+
+
+def compute_validation_flags(
+    ledger_errors: list,
+    script_errors: list,
+    epub_errors: list,
+    abbyy_used: bool,
+    ocr_used: bool,
+) -> dict:
+    """Validation records derived from the checks actually run (#218)."""
+    return {
+        "page_parity": not ledger_errors,
+        "epub_valid": not epub_errors,
+        "script_valid": not script_errors,
+        "abbyy_used": bool(abbyy_used),
+        "ocr_used": bool(ocr_used),
+        "validated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def validate_epub_bytes(data: bytes) -> list[str]:
+    """Structural EPUB check on the exact bytes about to be published (#218)."""
+    errors: list[str] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            if not names or names[0] != "mimetype":
+                errors.append("EPUB mimetype is not the first entry")
+            elif zf.read("mimetype") != b"application/epub+zip":
+                errors.append("EPUB mimetype is not application/epub+zip")
+            if "META-INF/container.xml" not in names:
+                errors.append("EPUB has no META-INF/container.xml")
+            opf_names = [n for n in names if n.endswith(".opf")]
+            if not opf_names:
+                errors.append("EPUB has no OPF package document")
+            for name in names:
+                if name.endswith((".xml", ".opf", ".xhtml", ".ncx")):
+                    try:
+                        ET.fromstring(zf.read(name))
+                    except ET.ParseError as exc:
+                        errors.append(f"EPUB {name} is not valid XML: {exc}")
+            if opf_names:
+                root = ET.fromstring(zf.read(opf_names[0]))
+                dc = "{http://purl.org/dc/elements/1.1/}"
+                for tag, placeholder in (("title", UNKNOWN_TITLE), ("creator", UNKNOWN_AUTHOR)):
+                    element = root.find(f".//{dc}{tag}")
+                    value = (element.text or "").strip() if element is not None else ""
+                    if not value or value == placeholder:
+                        errors.append(f"EPUB metadata has no real {tag}")
+    except Exception as exc:
+        errors.append(f"EPUB is not a readable zip: {exc}")
+    return errors
 
 
 class JobCancelled(Exception):
@@ -501,6 +574,14 @@ class PrepWorker:
 
         fm_sections = classify_frontmatter(raw_pages)
         chapters = detect_chapters(raw_pages, fm_sections)
+        # Chapter detection needs raw line structure; now that headings are
+        # known, strip them from the shipped text so the spoken header is not
+        # duplicated in the EPUB body and script segments (issue #218).
+        from worker.prep.cleanup import remove_chapter_headings
+
+        doc["pages"], heading_notes = remove_chapter_headings(doc["pages"], chapters)
+        if heading_notes:
+            logger.info("Chapter headings removed from body: %d", len(heading_notes))
         logger.info("Detected %d chapters", len(chapters))
         self.report_progress(job_id, {"stage": "chapters", "percent": 50, "total_chapters": len(chapters)})
         metadata = doc["metadata"]
@@ -522,6 +603,7 @@ class PrepWorker:
         )
         title = metadata.get("title") or title
         author = metadata.get("author") or author
+        require_known_metadata(title, author)
 
         logger.info("Getting cover...")
         self.report_progress(job_id, {"stage": "cover", "percent": 60})
@@ -577,6 +659,7 @@ class PrepWorker:
         self.check_cancelled(job_id)
         self.report_progress(job_id, {"stage": "epub", "percent": 90})
         epub_data = build_epub(title, author, language, doc["pages"], chapters, cover=cover_bytes)
+        epub_errors = validate_epub_bytes(epub_data)
 
         # Cleanup fidelity report (#65): K/U/R per book — the customer-facing
         # quality statement. Zero unattributed changes is the mechanism
@@ -692,15 +775,19 @@ class PrepWorker:
                     "unattributed_changes": fidelity["unattributed_changes"],
                 },
             },
-            validation={
-                "page_parity": True,
-                "epub_valid": True,
-                "script_valid": True,
-                "abbyy_used": abbyy_used,
-                "ocr_used": ocr_used,
-            },
+            validation=compute_validation_flags(
+                ledger_errors, script_errors, epub_errors, abbyy_used, ocr_used
+            ),
         )
         package_files["manifest.json"] = json.dumps(manifest)
+        # Prep-side contract gate (#218): the same validator the convert
+        # admission gate uses runs here on the exact artifacts about to be
+        # published. A violation fails the job; nothing is uploaded and
+        # /complete is never called.
+        violations = validate_package_files(package_files)
+        if violations:
+            detail = "; ".join(f"{v.code}: {v.message}" for v in violations)
+            raise ValueError(f"package validation failed: {detail}")
         package["manifest"] = manifest
         if output_prefix.startswith("s3://"):
             package_url = self._upload_package_s3(job, output_prefix, package_files)

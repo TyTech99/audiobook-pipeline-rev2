@@ -3,7 +3,7 @@ import difflib
 import re
 
 from worker.prep import pageparts
-from worker.prep.textutils import title_case as _title_case
+from worker.prep.textutils import has_spaced_letters, label_from_heading_line, title_case as _title_case
 # Backmatter exclusion keywords are defined once in page_types.py next to
 # the label table (issue #42); this is the "narration stops here" table.
 from worker.prep.page_types import BACKMATTER_EXCLUSION_RE as BACK_MATTER_RE
@@ -130,7 +130,15 @@ def back_matter_unit(units, after_unit, title, running=()):
 
 
 def heading_title(lines):
-    """An upper-case title is put in title case; a title set in mixed case is kept as printed."""
+    """An upper-case title is put in title case; a title set in mixed case is kept as printed.
+
+    OCR spaced-letter debris ('To Be H E N W E a S K E D T H E') is not a
+    title: dropping it lets the caller use the readable section label instead
+    of shipping garbage into the TOC and spoken header (issue #218).
+    """
+    lines = list(lines)
+    if any(has_spaced_letters(line) for line in lines):
+        return ""
     text = re.sub(r"\s+", " ", " ".join(lines)).strip()
     if not text:
         return ""
@@ -211,9 +219,11 @@ def find_headings(units):
                         title.append(line_text)
                         k += 1
                     h = {"unit": ui, "line": li, "title_end": k, "number": n, "title": heading_title(title)}
+                    readable = label_from_heading_line(label)
                     if not h["title"]:
                         h["title"] = label
-                    h["label"] = label
+                    if readable:
+                        h["label"] = readable
                     h["unnumbered"] = True
                     while found and found[-1]["number"] >= n and not found[-1].get("unnumbered"):
                         found.pop()
@@ -260,7 +270,9 @@ def find_headings(units):
             if not h["title"]:
                 h["title"] = f"Chapter {n}"
             if lesson_number(ln):                 # spoken as printed ('The First Lesson'), not as 'Chapter One'
-                h["label"] = re.sub(r"\s+", " ", ln.strip()).rstrip(".:")
+                readable = label_from_heading_line(ln)
+                if readable:
+                    h["label"] = readable
                 h["title"] = re.sub(r"(?<!\.)\.$", "", h["title"])     # 'The Coming of the Master.': the heading's own full stop
             if guessed:
                 h["guessed"] = True
