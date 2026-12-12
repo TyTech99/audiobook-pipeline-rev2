@@ -1,0 +1,295 @@
+"""Issue #218 RED tests: prep must ship a valid, legible, complete package.
+
+Written before any production change. Each test names one behavior the shipped
+job 8c1ed588 got wrong.
+"""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+from PIL import Image, ImageStat
+
+from package_contract.contract import (
+    PACKAGE_INVALID,
+    Violation,
+    cross_reference_errors,
+)
+from test_prep import _stub_prep_worker, make_test_pdf
+from worker.prep import cover as cover_mod
+from worker.prep import structure
+from worker.prep import worker as worker_mod
+from worker.prep.narrator_script import _chapter_header, build_narrator_script
+
+
+def _pages(*specs):
+    return [
+        {"page": n, "text": text, "action": "kept", "reason": "body text", "paragraphs": []}
+        for n, text in specs
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Page coverage: contract requires every kept page to be referenced
+# ---------------------------------------------------------------------------
+
+
+def test_script_references_kept_pages_before_the_first_chapter():
+    pages = _pages(
+        (1, "Copyright page text that is long enough to narrate."),
+        (2, "Chapter 1: Opening\n\nThe body text continues for a while here."),
+    )
+    chapters = [
+        {
+            "number": 1,
+            "title": "Opening",
+            "section": "chapter-1",
+            "start_page": 2,
+            "end_page": 2,
+            "pages": [2],
+        }
+    ]
+    script = build_narrator_script("j", "pdf", "f.pdf", "T", "A", "en", pages, chapters)
+    ledger = {"source_format": "pdf", "pages": [{"page": p["page"], "action": "kept"} for p in pages]}
+    assert cross_reference_errors(script, ledger) == []
+
+
+# ---------------------------------------------------------------------------
+# One spoken chapter heading; no duplicated labels
+# ---------------------------------------------------------------------------
+
+
+def test_header_is_spoken_once_when_label_equals_title():
+    ch = {
+        "number": 1,
+        "title": "Foreword",
+        "label": "Foreword",
+        "section": "section-foreword",
+        "start_page": 1,
+        "end_page": 1,
+        "pages": [1],
+    }
+    assert _chapter_header(ch) == "Foreword."
+
+
+def test_spaced_letter_heading_line_yields_no_label():
+    assert structure.label_from_heading_line("To Be H E N W E a S K E D T H E") is None
+
+
+def test_unreadable_label_is_not_spoken():
+    ch = {
+        "number": 2,
+        "title": "The Poetry of Food",
+        "label": "To Be H E N W E a S K E D T H E",
+        "section": "chapter-2",
+        "start_page": 2,
+        "end_page": 2,
+        "pages": [2],
+    }
+    header = _chapter_header(ch)
+    assert "H E N" not in header
+    assert header == "Chapter Two. The Poetry of Food."
+
+
+# ---------------------------------------------------------------------------
+# normalize_pages must remove the chapter heading from the body (old unit_lines)
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_pages_removes_the_chapter_heading_from_body():
+    from worker.prep.cleanup import remove_chapter_headings
+
+    page = {
+        "page": 1,
+        "text": "CHAPTER ONE\nTHE POETRY OF FOOD\n\nThis is the body text and it is long enough to narrate.\n",
+    }
+    chapters = [
+        {
+            "number": 1,
+            "title": "The Poetry of Food",
+            "section": "chapter-1",
+            "start_page": 1,
+            "end_page": 1,
+            "pages": [1],
+        }
+    ]
+    normalized, notes = remove_chapter_headings([page], chapters)
+    assert "THE POETRY OF FOOD" not in normalized[0]["text"]
+    assert "This is the body text" in normalized[0]["text"]
+    assert any(n[0] == "heading-removed" for n in notes)
+
+
+# ---------------------------------------------------------------------------
+# Garbage heading text must not survive into titles or duplicated body text
+# ---------------------------------------------------------------------------
+
+
+def test_spaced_letter_heading_is_not_used_as_chapter_title():
+    assert structure.heading_title(["To Be H E N W E a S K E D T H E"]) == ""
+
+
+def test_merged_heading_prefix_is_stripped_from_body():
+    from worker.prep.cleanup import remove_chapter_headings
+
+    text = ("PRESERVATION WITHOUT NUTRIENT LOSS A N N I N G O R F R E E Z I N G . "
+            "W I T H F E W exceptions, these seem to be our only choices.")
+    page = {"page": 1, "text": text, "paragraphs": [text]}
+    ch = {
+        "number": 1,
+        "title": "Preservation Without Nutrient Loss",
+        "section": "section-introduction",
+        "start_page": 1,
+        "end_page": 1,
+        "pages": [1],
+    }
+    cleaned, _ = remove_chapter_headings([page], [ch])
+    assert cleaned[0]["text"].startswith("exceptions,")
+    assert "PRESERVATION" not in cleaned[0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Real metadata: never publish the Unknown placeholders
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_metadata_is_rejected():
+    with pytest.raises(ValueError, match="Unknown Title"):
+        worker_mod.require_known_metadata("Unknown Title", "Author")
+    with pytest.raises(ValueError, match="Unknown Author"):
+        worker_mod.require_known_metadata("Title", "Unknown Author")
+    assert worker_mod.require_known_metadata("Preserving Food", "Isea Jensen") is None
+
+
+def test_process_job_fails_instead_of_shipping_unknown_metadata(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(make_test_pdf())
+    worker = _stub_prep_worker(tmp_path, out)
+    with pytest.raises(ValueError, match="Unknown Title"):
+        worker.process_job(
+            {
+                "job_id": "j-unknown",
+                "input_format": "pdf",
+                "input_url": f"file://{pdf}",
+                "metadata": {},
+            }
+        )
+    assert not (out / "manifest.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Computed validation flags, not literals
+# ---------------------------------------------------------------------------
+
+
+def test_validation_flags_follow_the_checks():
+    flags = worker_mod.compute_validation_flags(
+        ledger_errors=["ledger gap"],
+        script_errors=[],
+        epub_errors=["bad opf"],
+        abbyy_used=False,
+        ocr_used=True,
+    )
+    assert flags["page_parity"] is False
+    assert flags["epub_valid"] is False
+    assert flags["script_valid"] is True
+    assert flags["abbyy_used"] is False
+    assert flags["ocr_used"] is True
+    assert flags["validated_at"]
+
+    good = worker_mod.compute_validation_flags([], [], [], False, False)
+    assert good["page_parity"] is True
+    assert good["epub_valid"] is True
+    assert good["script_valid"] is True
+
+
+def test_process_job_manifest_flags_are_computed(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(make_test_pdf())
+    worker = _stub_prep_worker(tmp_path, out)
+    package = worker.process_job(
+        {
+            "job_id": "j-flags",
+            "input_format": "pdf",
+            "input_url": f"file://{pdf}",
+            "metadata": {"title": "T", "author": "A"},
+        }
+    )
+    validation = package["manifest"]["validation"]
+    assert validation["page_parity"] is True
+    assert validation["epub_valid"] is True
+    assert validation["script_valid"] is True
+
+
+# ---------------------------------------------------------------------------
+# Prep-side contract gate: never publish a package that fails validation
+# ---------------------------------------------------------------------------
+
+
+def test_contract_gate_blocks_publish_and_completion(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(make_test_pdf())
+
+    class RecordingHttp:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.calls.append(url)
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+        def get(self, url, headers=None, timeout=None, stream=None):
+            return type(
+                "R",
+                (),
+                {
+                    "status_code": 200,
+                    "content": b"",
+                    "raise_for_status": lambda self=None: None,
+                    "json": lambda self=None: {"status": "submitted"},
+                },
+            )()
+
+    http = RecordingHttp()
+    worker = _stub_prep_worker(tmp_path, out, http=http)
+    monkeypatch.setattr(
+        worker_mod,
+        "validate_package_files",
+        lambda files: [Violation(PACKAGE_INVALID, "kept page 1 is not referenced")],
+        raising=False,
+    )
+    with pytest.raises(ValueError, match="package validation failed"):
+        worker.process_job(
+            {
+                "job_id": "j-invalid",
+                "input_format": "pdf",
+                "input_url": f"file://{pdf}",
+                "metadata": {"title": "T", "author": "A"},
+            }
+        )
+    assert not (out / "manifest.json").exists()
+    assert not any("/complete" in url for url in http.calls)
+
+
+# ---------------------------------------------------------------------------
+# Legible cover: lift crushed shadow detail in an extracted cover
+# ---------------------------------------------------------------------------
+
+
+def test_extracted_cover_shadow_detail_is_lifted():
+    img = Image.new("RGB", (80, 80), (0, 0, 0))
+    for x in range(20, 60):
+        for y in range(20, 60):
+            img.putpixel((x, y), (40, 40, 40))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=100)
+
+    enhanced = Image.open(io.BytesIO(cover_mod.enhance_cover_legibility(buf.getvalue()))).convert("L")
+    before = Image.open(io.BytesIO(buf.getvalue())).convert("L")
+    assert ImageStat.Stat(enhanced).stddev > 2 * ImageStat.Stat(before).stddev

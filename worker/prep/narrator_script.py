@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
+from worker.prep.textutils import label_from_heading_line
+
 
 def build_narrator_script(
     job_id: str,
@@ -59,21 +61,46 @@ def build_narrator_script(
     ]
     segment_counter += 1
 
+    # Issue #218: a kept page that belongs to no detected chapter still has
+    # to appear in the script — the package contract requires every kept
+    # page to be referenced. Put those pages in a leading frontmatter
+    # section (no spoken heading: it is not a chapter).
+    chapter_pages = {p for ch in chapters for p in ch.get("pages", [])}
+    front_pages = [
+        p["page"] for p in pages
+        if p.get("action") != "skipped" and p["page"] not in chapter_pages
+    ]
+    if front_pages:
+        chapters = [
+            {
+                "number": 0,
+                "title": "Frontmatter",
+                "section": "frontmatter",
+                "start_page": front_pages[0],
+                "end_page": front_pages[-1],
+                "pages": front_pages,
+                "frontmatter": True,
+            },
+            *chapters,
+        ]
+
     for ch in chapters:
         segments = []
 
-        # Chapter header
-        header_text = _chapter_header(ch)
-        segments.append(
-            {
-                "id": f"seg-{segment_counter + 1:03d}",
-                "text": header_text,
-                "source_ref": f"page {ch['start_page']}",
-                "section": ch["section"],
-                "content_type": "header",
-            }
-        )
-        segment_counter += 1
+        # Chapter header — exactly one spoken heading per chapter; the
+        # frontmatter section is not a chapter and gets none.
+        if not ch.get("frontmatter"):
+            header_text = _chapter_header(ch)
+            segments.append(
+                {
+                    "id": f"seg-{segment_counter + 1:03d}",
+                    "text": header_text,
+                    "source_ref": f"page {ch['start_page']}",
+                    "section": ch["section"],
+                    "content_type": "header",
+                }
+            )
+            segment_counter += 1
 
         # Chapter content
         for page_num in ch["pages"]:
@@ -162,12 +189,16 @@ def build_narrator_script(
 
 
 def _chapter_header(ch: dict) -> str:
-    """The chapter's header as spoken."""
+    """The chapter's header as spoken — one heading, never a doubled label."""
     if ch.get("synthetic"):
         return f"{ch.get('title', 'The Complete Text')}."
-    if ch.get("label"):
-        return f"{ch['label']}. {ch['title']}."
-    return f"Chapter {_number_word(ch['number'])}. {ch['title']}."
+    title = ch.get("title", "")
+    label = label_from_heading_line(ch.get("label")) if ch.get("label") else None
+    if label and label.casefold() == title.casefold():
+        return f"{title}."
+    if label:
+        return f"{label}. {title}."
+    return f"Chapter {_number_word(ch['number'])}. {title}."
 
 
 def _number_word(n: int) -> str:
@@ -197,17 +228,46 @@ def _looks_like_body_text(text: str) -> bool:
     return False
 
 
-def _is_chapter_heading(text: str, ch: dict) -> bool:
-    """Check if text is the chapter heading (already in the header)."""
-    # Match "Chapter N:" or "CHAPTER N" patterns
-    import re
-    pattern = rf"^(Chapter|CHAPTER)\s*{_number_word(ch['number']).lower()}\s*[:.]?\s*$"
-    if re.match(pattern, text, re.IGNORECASE):
-        return True
-    # Match the chapter title exactly
-    if text.strip() == ch.get("title", "").strip():
-        return True
+def _heading_forms(ch: dict) -> set[str]:
+    """Readable forms a chapter heading can take in body text (issue #218)."""
+    forms = set()
+    for value in (ch.get("title"), ch.get("label")):
+        clean = label_from_heading_line(value) if value else None
+        if clean:
+            forms.add(clean.casefold())
+            forms.add(clean.replace(" ", "").casefold())
+    n = ch.get("number", 0)
+    for ordinal in (_number_word(n), str(n)):
+        forms.add(f"chapter {ordinal}".casefold())
+        forms.add(f"chapter {ordinal}:".casefold())
+    return {f for f in forms if f}
+
+
+def is_chapter_heading(text: str, ch: dict) -> bool:
+    """True when body text is a heading already spoken as this chapter's header.
+
+    Catches the exact 'Chapter N' / title forms and merged OCR headings such
+    as 'PRESERVATION WITHOUT NUTRIENT LOSS A N N I N G...' where the heading
+    runs into spaced-letter debris on the same line.
+    """
+    if ch.get("frontmatter"):
+        return False
+    clean = re.sub(r"\s+", " ", text.strip()).rstrip(".:").casefold()
+    compact = clean.replace(" ", "")
+    for form in _heading_forms(ch):
+        if clean == form or compact == form:
+            return True
+        if len(form) >= 12 and compact.startswith(form):
+            tail = compact[len(form):]
+            debris = bool(re.search(r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b", text))
+            # Only a short OCR-spaced tail is heading debris; ordinary prose
+            # after the heading must stay in the body.
+            if not tail or (debris and len(tail) <= 60):
+                return True
     return False
+
+
+_is_chapter_heading = is_chapter_heading
 
 
 def _split_paragraphs(text: str) -> list[str]:

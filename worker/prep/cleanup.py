@@ -650,3 +650,78 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
         norm["reason"] = orig.get("reason")
 
     return normalized_pages, notes
+
+
+def _strip_leading_heading(text: str, ch: dict) -> str:
+    """Remove a chapter heading merged into leading body text by OCR (#218)."""
+    from worker.prep.narrator_script import _heading_forms
+
+    collapsed = re.sub(
+        r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b",
+        lambda m: m.group(0).replace(" ", ""),
+        text,
+    )
+    flat = re.sub(r"\s+", " ", collapsed).strip()
+    compact = flat.replace(" ", "").casefold()
+    if not any(compact.startswith(f) for f in _heading_forms(ch) if len(f) >= 8):
+        return text
+    tokens = flat.split(" ")
+    i = 0
+    while i < len(tokens):
+        core = tokens[i].strip(".,:;!?\"'()[]")
+        if not core or core.isupper() or core.isdigit():
+            i += 1     # heading word, spaced-letter debris or stray punctuation
+            continue
+        break          # first mixed-case word: narration starts here
+    return " ".join(tokens[i:]) or text
+
+
+def remove_chapter_headings(pages: list[dict], chapters: list[dict] | None) -> tuple[list[dict], list[tuple]]:
+    """Drop the opening heading lines of each chapter from the shipped pages.
+
+    The narrator script speaks one header per chapter; the same words in the
+    EPUB body and in a body segment are duplicates (issue #218). This runs
+    after chapter detection, which needs the raw line structure, and before
+    the EPUB/script/package are built.
+    """
+    from worker.prep.narrator_script import is_chapter_heading
+
+    by_start: dict[int, list[dict]] = {}
+    for ch in chapters or []:
+        if not ch.get("frontmatter"):
+            by_start.setdefault(ch["start_page"], []).append(ch)
+
+    notes: list[tuple] = []
+    cleaned: list[dict] = []
+    for page in pages:
+        starts = by_start.get(page.get("page"), [])
+        if not starts:
+            cleaned.append(page)
+            continue
+        out = dict(page)
+        if "paragraphs" in page:
+            # Drop heading-only paragraphs, then strip a heading merged into
+            # the first body paragraph by OCR.
+            kept_paras = []
+            for para in page["paragraphs"]:
+                if any(is_chapter_heading(para, ch) for ch in starts):
+                    continue
+                for ch in starts:
+                    para = _strip_leading_heading(para, ch)
+                kept_paras.append(para)
+            out["paragraphs"] = kept_paras
+            out["text"] = "\n".join(kept_paras)
+        else:
+            kept_lines = []
+            for line in (page.get("text") or "").split("\n"):
+                if any(is_chapter_heading(line, ch) for ch in starts):
+                    notes.append((
+                        "heading-removed",
+                        f"pdf p.{page['page']}",
+                        "chapter heading '%s' (spoken header is added in the script)" % line.strip(),
+                    ))
+                    continue
+                kept_lines.append(line)
+            out["text"] = "\n".join(kept_lines)
+        cleaned.append(out)
+    return cleaned, notes
