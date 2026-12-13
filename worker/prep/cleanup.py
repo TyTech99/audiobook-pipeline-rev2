@@ -16,15 +16,24 @@ _SHORT_UPPER_DEBRIS_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z]\s+){1,}[A-Z]\s*[.:;,
 _ROMAN_DEBRIS_RE = re.compile(r"^\s*(?:[A-Za-z]{1,2}\s+)?[ivxlcdmIVXLCDM]{2,6}\s+[A-Za-z]{1,4}\s*$")
 
 
+class DictionaryUnavailableError(RuntimeError):
+    """The language word list is missing or unreadable; prep must fail (#227)."""
+
+
 def is_dictionary_word(word: str, language: str = "eng") -> bool:
-    """True when the language's word list contains ``word`` (#226 follow-up)."""
+    """True when the language's word list contains ``word`` (#226 follow-up).
+
+    A missing or unreadable list is not a silent 'no' — it raises a named
+    error so the job fails and no package is published (ty's #227 ruling).
+    """
     from worker.prep import dicts
 
     try:
         return word.lower() in dicts.words(language)
-    except (FileNotFoundError, ValueError) as exc:
-        logger.warning("dictionary unavailable for hyphen join: %s", exc)
-        return False
+    except (OSError, ValueError) as exc:
+        message = f"dictionary unavailable for language {language!r}: {exc}"
+        logger.error(message)
+        raise DictionaryUnavailableError(message) from exc
 
 
 def join_cross_page_hyphens(pages: list[dict], language: str = "eng") -> tuple[list[dict], list[tuple]]:
@@ -52,7 +61,14 @@ def join_cross_page_hyphens(pages: list[dict], language: str = "eng") -> tuple[l
         if not fragment or not continuation:
             continue
         joined = fragment.group(1) + continuation.group(1)
-        if is_dictionary_word(joined, language):
+        try:
+            known = is_dictionary_word(joined, language)
+        except DictionaryUnavailableError as exc:
+            raise DictionaryUnavailableError(
+                f"page {previous['page']} fragment '{fragment.group(1)}-' + "
+                f"'{continuation.group(1)}': {exc}"
+            ) from exc
+        if known:
             before[i] = before[i][:fragment.start(1)] + joined + " " + after[j][len(continuation.group(1)):].lstrip()
             after[j] = ""
             action = "cross-page-hyphen-joined"

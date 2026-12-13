@@ -34,6 +34,71 @@ def test_cross_page_hyphen_joins_only_dictionary_words(monkeypatch):
     assert joined[0]["cross_page_notes"] and joined[1]["cross_page_notes"]
 
 
+def test_absent_dictionary_raises_named_error(monkeypatch):
+    from worker.prep import cleanup, dicts
+
+    def missing(lang):
+        raise FileNotFoundError("word list for eng not found at /usr/share/dict/american-english-large")
+
+    monkeypatch.setattr(dicts, "words", missing)
+    with pytest.raises(cleanup.DictionaryUnavailableError, match="dictionary unavailable"):
+        cleanup.is_dictionary_word("precious")
+
+
+def test_unreadable_dictionary_raises_named_error(monkeypatch):
+    from worker.prep import cleanup, dicts
+
+    def unreadable(lang):
+        raise PermissionError("Permission denied: /usr/share/dict/american-english-large")
+
+    monkeypatch.setattr(dicts, "words", unreadable)
+    with pytest.raises(cleanup.DictionaryUnavailableError, match="dictionary unavailable"):
+        cleanup.is_dictionary_word("precious")
+
+
+@pytest.mark.skipif(not os.path.exists(SOURCE_PDF), reason="UAT source PDF not present")
+def test_process_job_fails_with_no_package_when_dictionary_absent(tmp_path, monkeypatch):
+    from worker.prep import cleanup, dicts
+
+    def missing(lang):
+        raise FileNotFoundError("word list for eng not found at /usr/share/dict/american-english-large")
+
+    monkeypatch.setattr(dicts, "words", missing)
+    calls = []
+
+    class RecordingHttp:
+        def post(self, url, headers=None, json=None, timeout=None):
+            calls.append((url, json))
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+        def get(self, url, headers=None, timeout=None, stream=None):
+            return type("R", (), {
+                "status_code": 200,
+                "content": b"",
+                "raise_for_status": lambda self=None: None,
+                "json": lambda self=None: {"status": "submitted"},
+            })()
+
+        def delete(self, url, headers=None):
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self=None: None})()
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(open(SOURCE_PDF, "rb").read())
+    worker = _stub_prep_worker(tmp_path, out, http=RecordingHttp())
+
+    with pytest.raises(cleanup.DictionaryUnavailableError, match="dictionary unavailable"):
+        worker.process_job({
+            "job_id": "j-227-no-dict",
+            "input_format": "pdf",
+            "input_url": f"file://{pdf}",
+            "metadata": {"title": "A Real Title", "author": "A Real Author"},
+        })
+    assert not (out / "manifest.json").exists()
+    assert not any("/complete" in url for url, _ in calls)
+
+
 @pytest.mark.skipif(not os.path.exists(SOURCE_PDF), reason="UAT source PDF not present")
 def test_source_pdf_ships_precious_season(tmp_path, monkeypatch):
     from worker.prep import cleanup
