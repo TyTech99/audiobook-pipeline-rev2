@@ -8,6 +8,8 @@ import re
 # OCR spaced-letter debris and page-mark artifacts (issue #218 reopened):
 # 'G A M', 'N A R', '^ xviii', 'w xiii up' are scanner damage, not prose.
 _SPACED_DEBRIS_RE = re.compile(r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b")
+# Two-letter fragments like 'O R .' and 'F R .' also come from the scan.
+_SHORT_UPPER_DEBRIS_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z]\s+){1,}[A-Z]\s*[.:;,]?")
 _ROMAN_DEBRIS_RE = re.compile(r"^\s*(?:[A-Za-z]{1,2}\s+)?[ivxlcdmIVXLCDM]{2,6}\s+[A-Za-z]{1,4}\s*$")
 
 
@@ -28,6 +30,8 @@ def drop_scanner_debris(text: str) -> str:
         line = re.sub(r"\s*\^[A-Z0-9\s?]{1,12}$", "", line)
         line = re.sub(r"\s*\^+\s*$", "", line)
         line = _SPACED_DEBRIS_RE.sub("", line)
+        line = _SHORT_UPPER_DEBRIS_RE.sub("", line)
+        line = re.sub(r"^\s*[.:;,]\s*", "", line)
         if re.fullmatch(r"\s*\^\s*[A-Z0-9\s?]{0,12}", line):
             continue
         if _ROMAN_DEBRIS_RE.match(line):

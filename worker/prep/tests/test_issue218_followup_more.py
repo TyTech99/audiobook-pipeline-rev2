@@ -48,6 +48,18 @@ def test_normalize_pages_removes_spaced_letter_debris_from_body():
     assert "A method of preservation" in text
 
 
+def test_short_uppercase_spaced_fragments_are_removed():
+    """'O R .' and 'F R .' are two-letter OCR debris, not prose."""
+    from worker.prep.cleanup import drop_scanner_debris
+
+    text = "O R . exceptions, these seem to be our only choices. F R . next sentence follows."
+    cleaned = drop_scanner_debris(text)
+    assert cleaned.startswith("exceptions,")
+    assert "O R" not in cleaned
+    assert "F R" not in cleaned
+    assert "next sentence follows." in cleaned
+
+
 def test_strip_heading_lines_removes_repeated_running_headers():
     """Page 11's 'Foreword to the First Edition' is a header, not narration."""
     from worker.prep.cleanup import strip_heading_lines
