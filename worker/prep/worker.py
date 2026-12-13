@@ -109,6 +109,37 @@ def validate_epub_bytes(data: bytes) -> list[str]:
     return errors
 
 
+def page_decision_records(pages: list[dict]) -> list[dict]:
+    """Per-page audit of the cleanup decisions that actually happened (#226).
+
+    Neutral about the unrepaired-fragment policy: this records work done, not
+    what should happen to a fragment that a future rule might reject.
+    """
+    records = []
+    for page in pages:
+        decisions = []
+        for action, where, detail in (page.get("norm_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
+        for action, where, detail in (page.get("heading_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
+        if not decisions:
+            decisions.append({
+                "action": "normalized",
+                "where": f"pdf p.{page['page']}",
+                "detail": "no layout defects detected on the shipped text",
+            })
+        if decisions:
+            records.append({
+                "page": page["page"],
+                "source": "text-layer" if not page.get("ocr_quality") else "ocr",
+                "decisions": decisions,
+                "kept": [],
+                "reverted": [],
+                "verify": True,
+            })
+    return records
+
+
 class JobCancelled(Exception):
     """Raised when a job is cancelled while being processed."""
     def __init__(self, job_id: str):
@@ -586,6 +617,18 @@ class PrepWorker:
         # classify_frontmatter + detect_chapters ran on raw line structure in
         # each format branch; the heading blocks are already stripped from
         # raw_pages before normalization (issue #218 reopened).
+        # Per-page decisions replace the empty cleanup log (#226).
+        cleanup_records = page_decision_records(doc["pages"])
+        recorded = {q["page"] for q in ocr_quality_pages}
+        for page in doc["pages"]:
+            if page["page"] not in recorded:
+                ocr_quality_pages.append({
+                    "page": page["page"],
+                    "source": "text-layer" if not page.get("ocr_quality") else "ocr",
+                    "ocr_quality": page.get("ocr_quality"),
+                    "cleanup": bool(page.get("cleanup")),
+                })
+        logger.info("Per-page cleanup decisions recorded: %d", len(cleanup_records))
         logger.info("Detected %d chapters", len(chapters))
         self.report_progress(job_id, {"stage": "chapters", "percent": 50, "total_chapters": len(chapters)})
         metadata = doc["metadata"]
@@ -679,6 +722,8 @@ class PrepWorker:
                 1 for p in doc["pages"] if p.get("ocr_quality") and not p["ocr_quality"]["passed"]
             ),
             "pages_cleaned": len(cleanup_records),
+            "pages_decision_recorded": len(cleanup_records),
+            "decisions_total": sum(len(r.get("decisions", [])) for r in cleanup_records),
             "pages_unverified": sum(1 for r in cleanup_records if r.get("verify") is False),
             "changes_kept": len(kept_changes),
             "changes_kept_by_class": _count_by(kept_changes, "class"),

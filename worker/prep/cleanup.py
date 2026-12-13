@@ -150,11 +150,11 @@ def unit_lines(unit, title, heading, first_unit, notes, running=(), start_line=0
         if end_line is None:
             notes.append(("page-number-removed", where, "footer page number %d" % f[1]))
     else:
-        r = pageparts.footer_roman(raw)
-        if r:
-            drop.add(r[0])
+        rz = pageparts.footer_roman_zone(raw)
+        if rz:
+            drop.update(range(rz[0], rz[1]))
             if end_line is None:
-                notes.append(("page-number-removed", where, "footer page number %s (roman)" % r[1]))
+                notes.append(("page-number-removed", where, "footer page number %s (roman)" % rz[2]))
     if first_unit and heading and not heading.get("synthetic"):
         drop.update(range(0, heading["title_end"]))
         if heading.get("treatise"):
@@ -634,10 +634,11 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
             drop.add(f[0])
             notes.append(("page-number-removed", where, "footer page number %d" % f[1]))
         else:
-            r = pageparts.footer_roman(raw)
-            if r:
-                drop.add(r[0])
-                notes.append(("page-number-removed", where, "footer page number %s (roman)" % r[1]))
+            rz = pageparts.footer_roman_zone(raw)
+            if rz:
+                drop.update(range(rz[0], rz[1]))
+                notes.append(("page-number-removed", where,
+                              "footer page number %s (roman)" % rz[2]))
 
         # Build clean lines (skip dropped lines and ornaments)
         lines = []
@@ -684,6 +685,7 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
         norm["ocr_quality"] = orig.get("ocr_quality")
         norm["action"] = orig.get("action")
         norm["reason"] = orig.get("reason")
+        norm["norm_notes"] = [n for n in notes if n[1] == f"pdf p.{norm['page']}"]
 
     return normalized_pages, notes
 
@@ -762,11 +764,13 @@ def strip_heading_lines(pages: list[dict], chapters: list[dict] | None) -> tuple
         kept = [drop_scanner_debris(line) for i, line in enumerate(lines) if i not in drop]
         out = dict(page)
         out["text"] = "\n".join(line for line in kept if line)
-        notes.append((
+        note = (
             "heading-removed",
-            f"pdf p.{page['page']}",
+            f"pdf p.{page_num}",
             "chapter heading block (spoken header is added in the script)",
-        ))
+        )
+        notes.append(note)
+        out["heading_notes"] = [note]
         cleaned.append(out)
     return cleaned, notes
 

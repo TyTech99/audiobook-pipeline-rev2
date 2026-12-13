@@ -48,6 +48,26 @@ def test_normalize_pages_removes_spaced_letter_debris_from_body():
     assert "A method of preservation" in text
 
 
+def test_text_layer_footer_with_ocr_debris_is_removed():
+    """The live normalize_pages path must drop the '^ / viii J ?' footer."""
+    from worker.prep import pageparts
+    from worker.prep.cleanup import normalize_pages
+
+    lines = [
+        "Or, consider how simple is it to wrap tomatoes in paper to extend their pre-",
+        "^",
+        "viii J ?",
+    ]
+    zone = pageparts.footer_roman_zone(lines)
+    assert zone == (1, 3, "viii")
+
+    normalized, notes = normalize_pages([{"page": 10, "text": "\n".join(lines)}])
+    text = normalized[0]["text"]
+    assert "viii" not in text and "^" not in text and "J ?" not in text
+    assert "extend their pre-" in text
+    assert any(n[0] == "page-number-removed" for n in notes)
+
+
 def test_short_uppercase_spaced_fragments_are_removed():
     """'O R .' and 'F R .' are two-letter OCR debris, not prose."""
     from worker.prep.cleanup import drop_scanner_debris

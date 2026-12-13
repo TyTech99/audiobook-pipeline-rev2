@@ -248,13 +248,37 @@ def footer_number(lines):
     return None
 
 
-def footer_roman(lines):
-    """A lone lower-case roman page number ('vii') as the last non-empty line. Returns (line_index, numeral) or None."""
+# A roman footer can arrive with OCR debris: 'viii', '^ viii J ?' (issue #226).
+_MANGLED_ROMAN_FOOTER_RE = re.compile(
+    r"^\s*(?:\^|\*)?\s*((?=[ivxlc])[ivxlc]{1,6})\s*(?:[A-Za-z]\s*[?!.]?|[?!.^])?\s*$",
+    re.IGNORECASE,
+)
+
+
+def footer_roman_zone(lines):
+    """Roman page-number footer as a line span, including OCR debris lines.
+
+    Returns (first_line, last_line_exclusive, numeral) or None. The old
+    `footer_roman` only accepted a bare numeral, so a scanned footer like
+    '^ / viii J ?' survived and was joined into body text by normalize_pages.
+    """
     k = len(lines) - 1
     while k >= 0 and not lines[k].strip():
         k -= 1
-    if k >= 0:
-        m = _ROMAN_ONLY.match(lines[k])
-        if m:
-            return k, m.group(1)
+    if k < 0:
+        return None
+    match = _MANGLED_ROMAN_FOOTER_RE.match(lines[k])
+    if not match:
+        return None
+    start = k
+    while start > 0 and re.fullmatch(r"\s*[\^*?\s]*", lines[start - 1]):
+        start -= 1
+    return start, k + 1, match.group(1)
+
+
+def footer_roman(lines):
+    """A lone lower-case roman page number ('vii') as the last non-empty line. Returns (line_index, numeral) or None."""
+    zone = footer_roman_zone(lines)
+    if zone:
+        return zone[1] - 1, zone[2]
     return None
