@@ -2,8 +2,11 @@
 Every rule is deterministic. Every change and every word the dictionary does not know goes to warnings.log.
 Author words are never rewritten, only layout artifacts are removed or repaired."""
 import json
+import logging
 import os
 import re
+
+logger = logging.getLogger("worker.prep.cleanup")
 
 # OCR spaced-letter debris and page-mark artifacts (issue #218 reopened):
 # 'G A M', 'N A R', '^ xviii', 'w xiii up' are scanner damage, not prose.
@@ -11,6 +14,63 @@ _SPACED_DEBRIS_RE = re.compile(r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b")
 # Two-letter fragments like 'O R .' and 'F R .' also come from the scan.
 _SHORT_UPPER_DEBRIS_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z]\s+){1,}[A-Z]\s*[.:;,]?")
 _ROMAN_DEBRIS_RE = re.compile(r"^\s*(?:[A-Za-z]{1,2}\s+)?[ivxlcdmIVXLCDM]{2,6}\s+[A-Za-z]{1,4}\s*$")
+
+
+def is_dictionary_word(word: str, language: str = "eng") -> bool:
+    """True when the language's word list contains ``word`` (#226 follow-up)."""
+    from worker.prep import dicts
+
+    try:
+        return word.lower() in dicts.words(language)
+    except (FileNotFoundError, ValueError) as exc:
+        logger.warning("dictionary unavailable for hyphen join: %s", exc)
+        return False
+
+
+def join_cross_page_hyphens(pages: list[dict], language: str = "eng") -> tuple[list[dict], list[tuple]]:
+    """Join a page-final hyphen fragment to the next page's lowercase start.
+
+    Deterministic and dictionary-gated: 'pre-' + 'cious' becomes 'precious'
+    only when the joined word is in the word list; otherwise both pages keep
+    their text and the skip is logged. No LLM call is involved.
+    """
+    cleaned = [dict(page) for page in pages]
+    notes: list[tuple] = []
+    for previous, following in zip(cleaned, cleaned[1:]):
+        before = str(previous.get("text") or "").split("\n")
+        after = str(following.get("text") or "").split("\n")
+        i = len(before) - 1
+        while i >= 0 and not before[i].strip():
+            i -= 1
+        j = 0
+        while j < len(after) and not after[j].strip():
+            j += 1
+        if i < 0 or j >= len(after):
+            continue
+        fragment = re.search(r"([A-Za-z]+)-\s*$", before[i])
+        continuation = re.match(r"([a-z]+)", after[j])
+        if not fragment or not continuation:
+            continue
+        joined = fragment.group(1) + continuation.group(1)
+        if is_dictionary_word(joined, language):
+            before[i] = before[i][:fragment.start(1)] + joined + " " + after[j][len(continuation.group(1)):].lstrip()
+            after[j] = ""
+            action = "cross-page-hyphen-joined"
+            detail = f"'{fragment.group(1)}-' + '{continuation.group(1)}' -> '{joined}' (dictionary word)"
+        else:
+            action = "cross-page-hyphen-skipped"
+            detail = f"'{fragment.group(1)}-' + '{continuation.group(1)}' -> '{joined}' not a dictionary word"
+        previous["text"] = "\n".join(before).rstrip()
+        following["text"] = "\n".join(after)
+        if "paragraphs" in previous:
+            previous["paragraphs"] = [line for line in previous["text"].split("\n") if line.strip()]
+        if "paragraphs" in following:
+            following["paragraphs"] = [line for line in following["text"].split("\n") if line.strip()]
+        note = (action, f"pdf p.{previous['page']}", detail)
+        notes.append(note)
+        previous.setdefault("cross_page_notes", []).append(note)
+        following.setdefault("cross_page_notes", []).append(note)
+    return cleaned, notes
 
 
 def drop_scanner_debris(text: str) -> str:
@@ -686,6 +746,8 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
         norm["action"] = orig.get("action")
         norm["reason"] = orig.get("reason")
         norm["norm_notes"] = [n for n in notes if n[1] == f"pdf p.{norm['page']}"]
+        norm["heading_notes"] = orig.get("heading_notes", [])
+        norm["cross_page_notes"] = orig.get("cross_page_notes", [])
 
     return normalized_pages, notes
 

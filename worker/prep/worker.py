@@ -122,6 +122,8 @@ def page_decision_records(pages: list[dict]) -> list[dict]:
             decisions.append({"action": action, "where": where, "detail": detail})
         for action, where, detail in (page.get("heading_notes") or []):
             decisions.append({"action": action, "where": where, "detail": detail})
+        for action, where, detail in (page.get("cross_page_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
         if not decisions:
             decisions.append({
                 "action": "normalized",
@@ -560,6 +562,16 @@ class PrepWorker:
                             sum(1 for n in norm_notes if n[0] == "header-removed"),
                             sum(1 for n in norm_notes if n[0] == "page-number-removed"),
                             sum(1 for n in norm_notes if n[0] in ("hyphen-joined", "hyphen-unresolved")))
+            # After footer/heading removal, join a page-final hyphen fragment
+            # to the next page's lowercase continuation only when the joined
+            # word is in the dictionary; log either decision (#226).
+            from worker.prep.cleanup import join_cross_page_hyphens
+
+            doc["pages"], hyphen_notes = join_cross_page_hyphens(
+                doc["pages"], job.get("metadata", {}).get("language") or "eng"
+            )
+            if hyphen_notes:
+                logger.info("Cross-page hyphen decisions: %d", len(hyphen_notes))
             # Word-level declaration on the SHIPPED text (#68) and the
             # fragment-completion records (#70) flow into the package logs
             # from here — post-normalize, so hyphen fragments are already
@@ -612,6 +624,11 @@ class PrepWorker:
             fm_sections = classify_frontmatter(raw_pages)
             chapters = detect_chapters(raw_pages, fm_sections)
             raw_pages, heading_notes = strip_heading_lines(raw_pages, chapters)
+            from worker.prep.cleanup import join_cross_page_hyphens
+
+            raw_pages, hyphen_notes = join_cross_page_hyphens(
+                raw_pages, job.get("metadata", {}).get("language") or "eng"
+            )
 
         self.check_cancelled(job_id)
         # classify_frontmatter + detect_chapters ran on raw line structure in
