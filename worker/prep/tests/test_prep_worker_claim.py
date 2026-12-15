@@ -201,6 +201,23 @@ def test_claim_job_merges_authoritative_job_from_claim_response():
     assert job["input_url"] == "file:///in/book.pdf"
 
 
+def test_ack_and_nack_remove_original_raw_payload():
+    raw = _message()
+    body = _claim_body("j1", retry_count=7)
+
+    ack_redis = RecordingRedis(raw)
+    ack_worker = _worker(RecordingHttp({"/jobs/j1/claim": _response(200, body)}), ack_redis)
+    ack_worker.ack_job(ack_worker.claim_job())
+    assert ack_redis.lrems[-1] == ("prep:processing", 1, raw)
+    assert "_claim_token" not in ack_redis.lrems[-1][2]
+
+    nack_redis = RecordingRedis(raw)
+    nack_worker = _worker(RecordingHttp({"/jobs/j1/claim": _response(200, body)}), nack_redis)
+    nack_worker.nack_job(nack_worker.claim_job(), "failed")
+    assert nack_redis.lrems[-1] == ("prep:processing", 1, raw)
+    assert "_claim_token" not in nack_redis.lrems[-1][2]
+
+
 def test_claim_job_returns_none_when_coordinator_rejects_claim():
     redis = RecordingRedis(_message())
     http = RecordingHttp({
