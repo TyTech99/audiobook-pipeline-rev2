@@ -117,6 +117,8 @@ class JobCancelled(Exception):
 
 
 class PrepWorker:
+    foreign_pin_backoff = 0.5
+
     def __init__(
         self,
         settings: dict,
@@ -146,6 +148,8 @@ class PrepWorker:
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
         self._heartbeat_interval = int(settings.get("heartbeat_interval_seconds", 30))
+        self._raw_queue_payloads: dict[str, str] = {}
+        self._foreign_pin_logged_job_id: str | None = None
         # #125 P5: the coordinator-issued claim token for the job currently
         # being processed; /start and /progress carry it.
         self._active_claim_token: str | None = None
@@ -301,9 +305,14 @@ class PrepWorker:
         # it; the coordinator still enforces the pin on the claim call.
         target = job.get("target_worker")
         if target and str(target) != str(self.worker_id):
-            logger.info("Skipping job %s pinned to worker %s", job_id, target)
-            self.redis.rpush("prep:pending", result)
+            if str(job_id) != self._foreign_pin_logged_job_id:
+                logger.info("Skipping job %s pinned to worker %s", job_id, target)
+                self._foreign_pin_logged_job_id = str(job_id)
+            else:
+                logger.debug("Still skipping job %s pinned to worker %s", job_id, target)
+            self.redis.lpush("prep:pending", result)
             self.redis.lrem("prep:processing", 1, result)
+            time.sleep(self.foreign_pin_backoff)
             return None
         # #125 P5 (COS ruling 2026-12-05): claim with the coordinator. It
         # issues the token and returns the authoritative job row (#125 item

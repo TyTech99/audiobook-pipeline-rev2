@@ -209,7 +209,7 @@ class _FakeRedis:
     def blmove(self, *args, **kwargs):
         return self.message
 
-    def rpush(self, name, value):
+    def lpush(self, name, value):
         self.pushed.append((name, value))
 
     def lrem(self, name, count, value):
@@ -221,8 +221,10 @@ class _NoClaimHttp:
         raise AssertionError("a job pinned to another worker must not be claimed")
 
 
-def test_prep_worker_passes_a_foreign_pinned_job_back():
+def test_prep_worker_passes_a_foreign_pinned_job_back(monkeypatch):
     from worker.prep.worker import PrepWorker
+
+    monkeypatch.setattr("worker.prep.worker.time.sleep", lambda _: None)
 
     message = json.dumps({"job_id": str(uuid4()), "target_worker": "another-worker"}).encode()
     worker = object.__new__(PrepWorker)
@@ -230,8 +232,8 @@ def test_prep_worker_passes_a_foreign_pinned_job_back():
     setattr(worker, "http", _NoClaimHttp())  # typed as httpx.Client; never reached
     worker.worker_id = "this-worker"
     assert worker.claim_job(timeout=0) is None
-    assert worker.redis.pushed[0][0] == "prep:pending"
-    assert worker.redis.removed[0][0] == "prep:processing"
+    assert worker.redis.pushed[0] == ("prep:pending", message)
+    assert worker.redis.removed[0] == ("prep:processing", 1, message)
 
 
 def test_heartbeat_reports_pinned_pending_counts(app):

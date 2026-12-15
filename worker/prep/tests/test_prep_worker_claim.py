@@ -43,15 +43,20 @@ class StubAnalyzer:
 class RecordingRedis:
     """One blmove delivery; records hset/hdel/lrem/delete."""
 
-    def __init__(self, message: str | None = None):
+    def __init__(self, message: str | None = None, messages: list[str] | None = None):
         self.message = message
+        self.messages = list(messages) if messages is not None else None
         self.hsets: list = []
         self.hdels: list = []
         self.lrems: list = []
+        self.lpushes: list = []
+        self.rpushes: list = []
         self.deleted: list = []
         self.sets: list = []
 
     def blmove(self, *args, **kwargs):
+        if self.messages is not None:
+            return self.messages.pop(0) if self.messages else None
         return self.message
 
     def hset(self, name, key, value):
@@ -65,6 +70,14 @@ class RecordingRedis:
     def lrem(self, name, count, value):
         self.lrems.append((name, count, value))
         return 0
+
+    def lpush(self, name, value):
+        self.lpushes.append((name, value))
+        return 1
+
+    def rpush(self, name, value):
+        self.rpushes.append((name, value))
+        return 1
 
     def delete(self, name):
         self.deleted.append(name)
@@ -201,6 +214,39 @@ def test_claim_job_returns_none_when_coordinator_rejects_claim():
     # the popped job is acked (removed from the processing list) so the run
     # loop does not spin on a job that cannot be claimed
     assert redis.lrems, "expected the rejected job to be acked"
+
+
+def test_foreign_pinned_job_rotates_to_queue_head(monkeypatch):
+    foreign = _message(job_id="foreign", target_worker="other-worker")
+    local = _message(job_id="local")
+    redis = RecordingRedis(messages=[foreign, local])
+    http = RecordingHttp({"/jobs/local/claim": _response(200, _claim_body("local"))})
+    worker = _worker(http, redis)
+    sleeps = []
+    monkeypatch.setattr("worker.prep.worker.time.sleep", sleeps.append)
+
+    assert worker.claim_job() is None
+    job = worker.claim_job()
+
+    assert job["job_id"] == "local"
+    assert redis.lpushes == [("prep:pending", foreign)]
+    assert redis.rpushes == []
+    assert redis.lrems[0] == ("prep:processing", 1, foreign)
+    assert sleeps == [worker.foreign_pin_backoff]
+
+
+def test_lone_foreign_pinned_job_uses_backoff(monkeypatch):
+    foreign = _message(job_id="foreign", target_worker="other-worker")
+    redis = RecordingRedis(foreign)
+    worker = _worker(RecordingHttp(), redis)
+    sleeps = []
+    monkeypatch.setattr("worker.prep.worker.time.sleep", sleeps.append)
+
+    assert worker.claim_job() is None
+    assert worker.claim_job() is None
+
+    assert sleeps == [worker.foreign_pin_backoff, worker.foreign_pin_backoff]
+    assert redis.lpushes == [("prep:pending", foreign), ("prep:pending", foreign)]
 
 
 def test_start_and_progress_carry_the_active_claim_token():
