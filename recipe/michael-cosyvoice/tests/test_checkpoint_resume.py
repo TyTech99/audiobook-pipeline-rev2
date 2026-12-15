@@ -55,18 +55,23 @@ def _write_tone_wav(path: pathlib.Path, seconds: float = 0.25, sr: int = 24000) 
         w.writeframes(bytes(frames))
 
 
-def _make_book(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A minimal book package: two chapters, one segment each."""
+def _make_book(tmp_path: pathlib.Path, *, empty_chapter: bool = False, only_empty: bool = False) -> pathlib.Path:
+    """A minimal book package with optional empty chapters."""
     input_dir = tmp_path / "input"
     input_dir.mkdir()
+    chapters = [] if only_empty else [
+        {"chapter": 1, "title": "One", "segments": [{"id": "seg-000", "text": "First segment."}]},
+        {"chapter": 2, "title": "Two", "segments": [{"id": "seg-001", "text": "Second segment."}]},
+    ]
+    if empty_chapter or only_empty:
+        chapters.append(
+            {"chapter": 3, "title": "Empty", "segments": [{"id": "seg-002", "text": "   "}]}
+        )
     script = {
         "title": "Test Book",
         "author": "Test Author",
         "language": "en",
-        "chapters": [
-            {"chapter": 1, "title": "One", "segments": [{"id": "seg-000", "text": "First segment."}]},
-            {"chapter": 2, "title": "Two", "segments": [{"id": "seg-001", "text": "Second segment."}]},
-        ],
+        "chapters": chapters,
     }
     (input_dir / "script.json").write_text(json.dumps(script))
     return input_dir
@@ -99,13 +104,13 @@ def _fake_m4b_bytes(titles: tuple[str, ...] = ("Opening Credits", "Chapter One",
     return ftyp + box(b"moov", mvhd, chpl, trak, udta) + box(b"mdat", b"\x00" * 32)
 
 
-def _install_fakes(monkeypatch, tmp_path, state):
+def _install_fakes(monkeypatch, tmp_path, state, *, empty_chapter: bool = False, only_empty: bool = False):
     """Fake engine + stubbed audio stages; returns (output_dir, call log).
 
     `state["fail_on_master"]` is a 1-based master_wav call number that raises
     (the forced job-level failure); None never fails.
     """
-    input_dir = _make_book(tmp_path)
+    input_dir = _make_book(tmp_path, empty_chapter=empty_chapter, only_empty=only_empty)
     output_dir = tmp_path / "output"
 
     monkeypatch.setattr(run, "INPUT_DIR", input_dir)
@@ -238,3 +243,23 @@ def test_job_level_retry_resumes_checkpointed_chapter(monkeypatch, tmp_path):
     # Both chapters are in the retried output, so the resume fed the assembly.
     assert (output_dir / "mp3" / "chapter-001.mp3").exists()
     assert (output_dir / "mp3" / "chapter-002.mp3").exists()
+
+
+def test_all_empty_chapter_is_skipped_before_mastering(monkeypatch, tmp_path, caplog):
+    state = {"master_calls": 0, "fail_on_master": None}
+    output_dir, calls = _install_fakes(monkeypatch, tmp_path, state, empty_chapter=True)
+
+    assert run.main() == 0
+    assert "seg-002.wav" not in calls
+    assert (output_dir / "mp3" / "chapter-001.mp3").exists()
+    assert (output_dir / "mp3" / "chapter-002.mp3").exists()
+    assert not (output_dir / "mp3" / "chapter-003.mp3").exists()
+    assert "empty" in caplog.text.lower()
+
+
+def test_book_with_only_empty_chapters_fails_cleanly(monkeypatch, tmp_path, caplog):
+    state = {"master_calls": 0, "fail_on_master": None}
+    _install_fakes(monkeypatch, tmp_path, state, only_empty=True)
+
+    assert run.main() == 1
+    assert "No chapters were generated" in caplog.text
