@@ -181,6 +181,9 @@ class DockerRecipeRunner(RecipeRunner):
 
 
 class TTSWorker:
+    foreign_pin_backoff = 0.5
+    _foreign_pin_logged_job_id: str | None = None
+
     def __init__(
         self,
         settings: dict,
@@ -204,6 +207,8 @@ class TTSWorker:
         self._heartbeat_thread: threading.Thread | None = None
         self._heartbeat_stop = threading.Event()
         self._heartbeat_interval = int(settings.get("heartbeat_interval_seconds", 30))
+        self._raw_queue_payloads: dict[str, str] = {}
+        self._foreign_pin_logged_job_id: str | None = None
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
@@ -401,15 +406,21 @@ class TTSWorker:
             return None
         job = json.loads(result)
         job_id = job.get("job_id")
-        # #107: a pinned job rides the normal queue. If it targets another
-        # worker, put the exact popped message back and let that worker take
+        # #107: a pinned job rides the normal queue.
+        # If it targets another worker, put the exact popped message back and let that worker take
         # it; the coordinator still enforces the pin on the claim call.
         target = job.get("target_worker")
         if target and str(target) != str(self.worker_id):
-            logger.info("Skipping job %s pinned to worker %s", job_id, target)
-            self.redis.rpush("convert:pending", result)
+            if str(job_id) != self._foreign_pin_logged_job_id:
+                logger.info("Skipping job %s pinned to worker %s", job_id, target)
+                self._foreign_pin_logged_job_id = str(job_id)
+            else:
+                logger.debug("Still skipping job %s pinned to worker %s", job_id, target)
+            self.redis.lpush("convert:pending", result)
             self.redis.lrem("convert:processing", 1, result)
+            time.sleep(self.foreign_pin_backoff)
             return None
+        self._raw_queue_payloads[str(job_id)] = result
         # #125 P5 (COS ruling 2026-12-05): claim with the coordinator. It
         # issues the token and returns the authoritative job row (#125 item
         # 5 — no broad node read needed). The Redis job:claims hset stays:
@@ -436,13 +447,15 @@ class TTSWorker:
     def ack_job(self, job: dict) -> None:
         """Remove job from processing queue after successful completion."""
         job_id = job.get("job_id")
-        self.redis.lrem("convert:processing", 1, json.dumps(job, sort_keys=True))
+        raw = self._raw_queue_payloads.pop(str(job_id))
+        self.redis.lrem("convert:processing", 1, raw)
         self.redis.hdel("job:claims", job_id)
 
     def nack_job(self, job: dict, error: str) -> None:
         """Remove job from processing queue after failure."""
         job_id = job.get("job_id")
-        self.redis.lrem("convert:processing", 1, json.dumps(job, sort_keys=True))
+        raw = self._raw_queue_payloads.pop(str(job_id))
+        self.redis.lrem("convert:processing", 1, raw)
         self.redis.hdel("job:claims", job_id)
 
     def process_job(self, job: dict) -> dict:
