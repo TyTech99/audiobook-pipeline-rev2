@@ -24,6 +24,18 @@ def has_spaced_letters(text):
     return bool(_SPACED_LETTERS_RE.search(text or ""))
 
 
+def has_spaced_letter_debris(text, min_letters=4):
+    """True when text still carries a spaced-letter OCR run (issue #218).
+
+    The package gate rejects residual debris of at least `min_letters`
+    space-separated single letters (default 4) in shipped XHTML text.
+    """
+    if not text or min_letters < 2:
+        return False
+    pattern = re.compile(r"(?<![A-Za-z])(?:[A-Za-z][ \t]+){%d,}[A-Za-z](?![A-Za-z])" % (min_letters - 1))
+    return bool(pattern.search(text))
+
+
 def title_case(text):
     small = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "of", "on", "or", "the", "to"}
     words = text.lower().split()

@@ -34,6 +34,7 @@ from worker.prep.epub_parser import classify_epub_item, parse_epub
 from worker.prep.llm.analyzer import Analyzer, analyzer_from_settings
 from worker.prep.metadata_enrich import enrich_metadata
 from worker.prep.narrator_script import build_narrator_script, validate_script
+from worker.prep.textutils import has_spaced_letter_debris
 from worker.prep.page_ledger import build_page_ledger, validate_page_ledger
 from worker.prep.pdf_parser import classify_page, detect_chapters, parse_pdf
 
@@ -113,6 +114,10 @@ def validate_epub_bytes(data: bytes) -> list[str]:
                         uuid.UUID(identifier[len("urn:uuid:"):])
                     except ValueError:
                         errors.append(f"EPUB dc:identifier is not a valid UUID: {identifier!r}")
+                for page_name in (n for n in names if n.endswith((".xhtml", ".html", ".htm"))):
+                    page_root = ET.fromstring(zf.read(page_name))
+                    if has_spaced_letter_debris(" ".join(page_root.itertext())):
+                        errors.append(f"EPUB {page_name} contains spaced-letter OCR debris")
                 for ncx_name in (n for n in names if n.endswith(".ncx")):
                     ncx = ET.fromstring(zf.read(ncx_name))
                     for meta in ncx.iter():

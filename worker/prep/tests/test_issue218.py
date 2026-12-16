@@ -558,3 +558,26 @@ def test_local_cover_enhancement_recovers_dark_panels_and_keeps_bright_panel():
     assert bright_after.mean() > 150
     assert (bright_after > 180).mean() > 0.4
     assert (bright_after < 120).mean() > 0.02
+
+
+# ---------------------------------------------------------------------------
+# EPUB text-quality gate rejects residual spaced-letter debris (commit 5)
+# ---------------------------------------------------------------------------
+
+
+def _epub_with_body(text: str) -> bytes:
+    pages = [{"page": 1, "text": text}]
+    chapters = [{"number": 1, "title": "Chapter One", "section": "chapter-1", "pages": [1]}]
+    return _build_epub("Preserving Food", "Isea Jensen", "en", pages, chapters)
+
+
+def test_validate_epub_rejects_spaced_letter_debris():
+    epub = _epub_with_body("E H E N W E A S K E D T H E R E A D E R S and more text.")
+    errors = worker_mod.validate_epub_bytes(epub)
+    assert any("spaced-letter OCR debris" in e for e in errors)
+
+
+def test_validate_epub_allows_clean_text_and_three_letter_debris():
+    assert worker_mod.validate_epub_bytes(_epub_with_body("Clean narration text here.")) == []
+    short = _epub_with_body("A short G A M and N A R fragment.")
+    assert worker_mod.validate_epub_bytes(short) == []
