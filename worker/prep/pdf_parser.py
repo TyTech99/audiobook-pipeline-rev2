@@ -356,6 +356,12 @@ def detect_chapters(pages: list[dict], fm_sections: dict[int, str] | None = None
                     "start_page": units[h["unit"]]["pdf_page"],
                     "end_page": units[last_unit]["pdf_page"],
                     "pages": [units[i]["pdf_page"] for i in range(h["unit"], last_unit + 1)],
+                    # Exact heading lines on the opening page. The spoken
+                    # header is added by the script, so these lines must be
+                    # removed from the shipped text (#218 reopened).
+                    "heading_page": units[h["unit"]]["pdf_page"],
+                    "heading_line": h.get("line", -1),
+                    "heading_end_line": h.get("title_end", 0),
                 }
                 if h.get("label"):
                     ch["label"] = h["label"]

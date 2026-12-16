@@ -109,6 +109,47 @@ def enhance_cover_legibility(cover_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+def overlay_cover_text(cover_bytes: bytes, title: str, author: str) -> bytes:
+    """Put the real title/author on a high-contrast band over the cover art.
+
+    A dark-on-dark scan can be shadow-lifted, but the print itself may still
+    be unreadable (issue #218 reopened). Keeping the art and adding a legible
+    caption guarantees the front cover names the book and its author.
+    """
+    img = Image.open(io.BytesIO(cover_bytes))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    width, height = img.size
+    band_height = max(140, int(height * 0.24))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([(0, height - band_height), (width, height)], fill=(10, 16, 22))
+    try:
+        title_font = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", max(24, width // 20)
+        )
+        author_font = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", max(16, width // 30)
+        )
+    except OSError:
+        title_font = author_font = ImageFont.load_default()
+    title_step = max(24, width // 20) + 6
+    author_step = max(16, width // 30) + 4
+
+    y = height - band_height + 14
+    for line in _wrap_text(title, title_font, draw, width - 40)[:3]:
+        draw.text((20, y), line, fill=(255, 255, 255), font=title_font)
+        y += title_step
+    author_lines = _wrap_text(author, author_font, draw, width - 40)[:2]
+    y = height - 16 - len(author_lines) * author_step
+    for line in author_lines:
+        draw.text((20, y), line, fill=(235, 240, 245), font=author_font)
+        y += author_step
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
 def search_cover(title: str, author: str, http: httpx.Client | None = None) -> bytes | None:
     client = http or httpx.Client(timeout=15)
     try:
@@ -193,7 +234,7 @@ def get_cover(
         cover = None
 
     if cover:
-        return enhance_cover_legibility(cover), "extracted"
+        return overlay_cover_text(enhance_cover_legibility(cover), title, author), "extracted"
 
     cover = search_cover(title, author, http=http)
     if cover:

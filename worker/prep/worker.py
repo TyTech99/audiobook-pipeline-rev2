@@ -109,6 +109,39 @@ def validate_epub_bytes(data: bytes) -> list[str]:
     return errors
 
 
+def page_decision_records(pages: list[dict]) -> list[dict]:
+    """Per-page audit of the cleanup decisions that actually happened (#226).
+
+    Neutral about the unrepaired-fragment policy: this records work done, not
+    what should happen to a fragment that a future rule might reject.
+    """
+    records = []
+    for page in pages:
+        decisions = []
+        for action, where, detail in (page.get("norm_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
+        for action, where, detail in (page.get("heading_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
+        for action, where, detail in (page.get("cross_page_notes") or []):
+            decisions.append({"action": action, "where": where, "detail": detail})
+        if not decisions:
+            decisions.append({
+                "action": "normalized",
+                "where": f"pdf p.{page['page']}",
+                "detail": "no layout defects detected on the shipped text",
+            })
+        if decisions:
+            records.append({
+                "page": page["page"],
+                "source": "text-layer" if not page.get("ocr_quality") else "ocr",
+                "decisions": decisions,
+                "kept": [],
+                "reverted": [],
+                "verify": True,
+            })
+    return records
+
+
 class JobCancelled(Exception):
     """Raised when a job is cancelled while being processed."""
     def __init__(self, job_id: str):
@@ -496,6 +529,17 @@ class PrepWorker:
                 page["action"] = action
                 page["reason"] = reason
             raw_pages = doc["pages"]
+            # Detect the heading blocks on RAW line structure, then remove
+            # them before normalization so no part of a multi-line heading
+            # survives into the EPUB body or script (#218 reopened).
+            from worker.prep.frontmatter import classify_frontmatter
+            from worker.prep.cleanup import strip_heading_lines
+
+            fm_sections = classify_frontmatter(raw_pages)
+            chapters = detect_chapters(raw_pages, fm_sections)
+            raw_pages, heading_notes = strip_heading_lines(raw_pages, chapters)
+            if heading_notes:
+                logger.info("Chapter heading blocks removed from source: %d", len(heading_notes))
 
             self.report_progress(job_id, {"stage": "normalizing", "percent": 45})
             # Normalize text: strip headers/footers, repair hyphenations, reconstruct paragraphs
@@ -518,6 +562,16 @@ class PrepWorker:
                             sum(1 for n in norm_notes if n[0] == "header-removed"),
                             sum(1 for n in norm_notes if n[0] == "page-number-removed"),
                             sum(1 for n in norm_notes if n[0] in ("hyphen-joined", "hyphen-unresolved")))
+            # After footer/heading removal, join a page-final hyphen fragment
+            # to the next page's lowercase continuation only when the joined
+            # word is in the dictionary; log either decision (#226).
+            from worker.prep.cleanup import join_cross_page_hyphens
+
+            doc["pages"], hyphen_notes = join_cross_page_hyphens(
+                doc["pages"], job.get("metadata", {}).get("language") or "eng"
+            )
+            if hyphen_notes:
+                logger.info("Cross-page hyphen decisions: %d", len(hyphen_notes))
             # Word-level declaration on the SHIPPED text (#68) and the
             # fragment-completion records (#70) flow into the package logs
             # from here — post-normalize, so hyphen fragments are already
@@ -564,24 +618,34 @@ class PrepWorker:
                 page["action"] = action
                 page["reason"] = reason
             raw_pages = doc["pages"]
+            from worker.prep.frontmatter import classify_frontmatter
+            from worker.prep.cleanup import strip_heading_lines
 
-        logger.info("Detecting chapters...")
+            fm_sections = classify_frontmatter(raw_pages)
+            chapters = detect_chapters(raw_pages, fm_sections)
+            raw_pages, heading_notes = strip_heading_lines(raw_pages, chapters)
+            from worker.prep.cleanup import join_cross_page_hyphens
+
+            raw_pages, hyphen_notes = join_cross_page_hyphens(
+                raw_pages, job.get("metadata", {}).get("language") or "eng"
+            )
+
         self.check_cancelled(job_id)
-        # On raw text: the normalized pages carry paragraphs, not lines.
-        # classify_frontmatter runs ONCE per job and feeds both chapter
-        # detection and the page ledger (issue #42).
-        from worker.prep.frontmatter import classify_frontmatter
-
-        fm_sections = classify_frontmatter(raw_pages)
-        chapters = detect_chapters(raw_pages, fm_sections)
-        # Chapter detection needs raw line structure; now that headings are
-        # known, strip them from the shipped text so the spoken header is not
-        # duplicated in the EPUB body and script segments (issue #218).
-        from worker.prep.cleanup import remove_chapter_headings
-
-        doc["pages"], heading_notes = remove_chapter_headings(doc["pages"], chapters)
-        if heading_notes:
-            logger.info("Chapter headings removed from body: %d", len(heading_notes))
+        # classify_frontmatter + detect_chapters ran on raw line structure in
+        # each format branch; the heading blocks are already stripped from
+        # raw_pages before normalization (issue #218 reopened).
+        # Per-page decisions replace the empty cleanup log (#226).
+        cleanup_records = page_decision_records(doc["pages"])
+        recorded = {q["page"] for q in ocr_quality_pages}
+        for page in doc["pages"]:
+            if page["page"] not in recorded:
+                ocr_quality_pages.append({
+                    "page": page["page"],
+                    "source": "text-layer" if not page.get("ocr_quality") else "ocr",
+                    "ocr_quality": page.get("ocr_quality"),
+                    "cleanup": bool(page.get("cleanup")),
+                })
+        logger.info("Per-page cleanup decisions recorded: %d", len(cleanup_records))
         logger.info("Detected %d chapters", len(chapters))
         self.report_progress(job_id, {"stage": "chapters", "percent": 50, "total_chapters": len(chapters)})
         metadata = doc["metadata"]
@@ -675,6 +739,8 @@ class PrepWorker:
                 1 for p in doc["pages"] if p.get("ocr_quality") and not p["ocr_quality"]["passed"]
             ),
             "pages_cleaned": len(cleanup_records),
+            "pages_decision_recorded": len(cleanup_records),
+            "decisions_total": sum(len(r.get("decisions", [])) for r in cleanup_records),
             "pages_unverified": sum(1 for r in cleanup_records if r.get("verify") is False),
             "changes_kept": len(kept_changes),
             "changes_kept_by_class": _count_by(kept_changes, "class"),

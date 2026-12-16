@@ -132,13 +132,11 @@ def back_matter_unit(units, after_unit, title, running=()):
 def heading_title(lines):
     """An upper-case title is put in title case; a title set in mixed case is kept as printed.
 
-    OCR spaced-letter debris ('To Be H E N W E a S K E D T H E') is not a
-    title: dropping it lets the caller use the readable section label instead
-    of shipping garbage into the TOC and spoken header (issue #218).
+    OCR spaced-letter debris ('H E N W E') is not part of a title: dropping
+    those lines keeps the readable words and avoids shipping garbage into
+    the TOC and spoken header (issue #218 reopened).
     """
-    lines = list(lines)
-    if any(has_spaced_letters(line) for line in lines):
-        return ""
+    lines = [line for line in lines if not has_spaced_letters(line)]
     text = re.sub(r"\s+", " ", " ".join(lines)).strip()
     if not text:
         return ""
@@ -218,10 +216,29 @@ def find_headings(units):
                             break
                         title.append(line_text)
                         k += 1
+                    # A matched line like 'BOOK CAME' can be the middle of a
+                    # longer all-caps heading ('HOW THIS BOOK CAME TO BE').
+                    # Include the matched line and preceding caps lines in the
+                    # title so the TOC gets the whole heading, not a fragment
+                    # (issue #218 reopened).
+                    j = li - 1
+                    mid_heading = (
+                        j >= 0 and lines[j].strip() and len(lines[j].strip()) <= 50
+                        and pageparts._mostly_upper(lines[j])
+                    )
+                    if title and mid_heading and pageparts._mostly_upper(lines[li]):
+                        title.insert(0, lines[li].strip())
+                        while j >= 0 and lines[j].strip() and len(lines[j].strip()) <= 50 \
+                                and pageparts._mostly_upper(lines[j]):
+                            title.insert(0, lines[j].strip())
+                            j -= 1
                     h = {"unit": ui, "line": li, "title_end": k, "number": n, "title": heading_title(title)}
                     readable = label_from_heading_line(label)
                     if not h["title"]:
                         h["title"] = label
+                    elif readable and not h["title"].casefold().startswith(readable.casefold()) \
+                            and readable.casefold() in h["title"].casefold():
+                        readable = None   # a phrase inside the title, not a second spoken label
                     if readable:
                         h["label"] = readable
                     h["unnumbered"] = True

@@ -2,8 +2,119 @@
 Every rule is deterministic. Every change and every word the dictionary does not know goes to warnings.log.
 Author words are never rewritten, only layout artifacts are removed or repaired."""
 import json
+import logging
 import os
 import re
+
+logger = logging.getLogger("worker.prep.cleanup")
+
+# OCR spaced-letter debris and page-mark artifacts (issue #218 reopened):
+# 'G A M', 'N A R', '^ xviii', 'w xiii up' are scanner damage, not prose.
+_SPACED_DEBRIS_RE = re.compile(r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b")
+# Two-letter fragments like 'O R .' and 'F R .' also come from the scan.
+_SHORT_UPPER_DEBRIS_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z]\s+){1,}[A-Z]\s*[.:;,]?")
+_ROMAN_DEBRIS_RE = re.compile(r"^\s*(?:[A-Za-z]{1,2}\s+)?[ivxlcdmIVXLCDM]{2,6}\s+[A-Za-z]{1,4}\s*$")
+
+
+class DictionaryUnavailableError(RuntimeError):
+    """The language word list is missing or unreadable; prep must fail (#227)."""
+
+
+def is_dictionary_word(word: str, language: str = "eng") -> bool:
+    """True when the language's word list contains ``word`` (#226 follow-up).
+
+    A missing or unreadable list is not a silent 'no' — it raises a named
+    error so the job fails and no package is published (ty's #227 ruling).
+    """
+    from worker.prep import dicts
+
+    try:
+        return word.lower() in dicts.words(language)
+    except (OSError, ValueError) as exc:
+        message = f"dictionary unavailable for language {language!r}: {exc}"
+        logger.error(message)
+        raise DictionaryUnavailableError(message) from exc
+
+
+def join_cross_page_hyphens(pages: list[dict], language: str = "eng") -> tuple[list[dict], list[tuple]]:
+    """Join a page-final hyphen fragment to the next page's lowercase start.
+
+    Deterministic and dictionary-gated: 'pre-' + 'cious' becomes 'precious'
+    only when the joined word is in the word list; otherwise both pages keep
+    their text and the skip is logged. No LLM call is involved.
+    """
+    cleaned = [dict(page) for page in pages]
+    notes: list[tuple] = []
+    for previous, following in zip(cleaned, cleaned[1:]):
+        before = str(previous.get("text") or "").split("\n")
+        after = str(following.get("text") or "").split("\n")
+        i = len(before) - 1
+        while i >= 0 and not before[i].strip():
+            i -= 1
+        j = 0
+        while j < len(after) and not after[j].strip():
+            j += 1
+        if i < 0 or j >= len(after):
+            continue
+        fragment = re.search(r"([A-Za-z]+)-\s*$", before[i])
+        continuation = re.match(r"([a-z]+)", after[j])
+        if not fragment or not continuation:
+            continue
+        joined = fragment.group(1) + continuation.group(1)
+        try:
+            known = is_dictionary_word(joined, language)
+        except DictionaryUnavailableError as exc:
+            raise DictionaryUnavailableError(
+                f"page {previous['page']} fragment '{fragment.group(1)}-' + "
+                f"'{continuation.group(1)}': {exc}"
+            ) from exc
+        if known:
+            before[i] = before[i][:fragment.start(1)] + joined + " " + after[j][len(continuation.group(1)):].lstrip()
+            after[j] = ""
+            action = "cross-page-hyphen-joined"
+            detail = f"'{fragment.group(1)}-' + '{continuation.group(1)}' -> '{joined}' (dictionary word)"
+        else:
+            action = "cross-page-hyphen-skipped"
+            detail = f"'{fragment.group(1)}-' + '{continuation.group(1)}' -> '{joined}' not a dictionary word"
+        previous["text"] = "\n".join(before).rstrip()
+        following["text"] = "\n".join(after)
+        if "paragraphs" in previous:
+            previous["paragraphs"] = [line for line in previous["text"].split("\n") if line.strip()]
+        if "paragraphs" in following:
+            following["paragraphs"] = [line for line in following["text"].split("\n") if line.strip()]
+        note = (action, f"pdf p.{previous['page']}", detail)
+        notes.append(note)
+        previous.setdefault("cross_page_notes", []).append(note)
+        following.setdefault("cross_page_notes", []).append(note)
+    return cleaned, notes
+
+
+def drop_scanner_debris(text: str) -> str:
+    """Remove OCR spaced-letter runs and stray page marks from text."""
+    kept = []
+    for line in text.split("\n"):
+        if re.fullmatch(r"\s*[\^\*]+\s*", line):
+            continue
+        if re.match(r"^\^\s*Chapter\b", line, re.IGNORECASE):
+            # A table-of-contents line spliced into the page text. Keep the
+            # prose after it when there is any, never the heading itself.
+            if " - " in line:
+                line = line.split(" - ", 1)[1]
+            else:
+                continue
+        line = re.sub(r"\s*\^\s*[ivxlcdmIVXLCDM]{1,6}\s*$", "", line)
+        line = re.sub(r"\s*\^[A-Z0-9\s?]{1,12}$", "", line)
+        line = re.sub(r"\s*\^+\s*$", "", line)
+        line = _SPACED_DEBRIS_RE.sub("", line)
+        line = _SHORT_UPPER_DEBRIS_RE.sub("", line)
+        line = re.sub(r"^\s*[.:;,]\s*", "", line)
+        if re.fullmatch(r"\s*\^\s*[A-Z0-9\s?]{0,12}", line):
+            continue
+        if _ROMAN_DEBRIS_RE.match(line):
+            continue
+        kept.append(line.strip())
+    return re.sub(r"[ \t]{2,}", " ", "\n".join(kept)).strip()
+
 
 try:
     from spellchecker import SpellChecker
@@ -115,11 +226,11 @@ def unit_lines(unit, title, heading, first_unit, notes, running=(), start_line=0
         if end_line is None:
             notes.append(("page-number-removed", where, "footer page number %d" % f[1]))
     else:
-        r = pageparts.footer_roman(raw)
-        if r:
-            drop.add(r[0])
+        rz = pageparts.footer_roman_zone(raw)
+        if rz:
+            drop.update(range(rz[0], rz[1]))
             if end_line is None:
-                notes.append(("page-number-removed", where, "footer page number %s (roman)" % r[1]))
+                notes.append(("page-number-removed", where, "footer page number %s (roman)" % rz[2]))
     if first_unit and heading and not heading.get("synthetic"):
         drop.update(range(0, heading["title_end"]))
         if heading.get("treatise"):
@@ -599,10 +710,11 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
             drop.add(f[0])
             notes.append(("page-number-removed", where, "footer page number %d" % f[1]))
         else:
-            r = pageparts.footer_roman(raw)
-            if r:
-                drop.add(r[0])
-                notes.append(("page-number-removed", where, "footer page number %s (roman)" % r[1]))
+            rz = pageparts.footer_roman_zone(raw)
+            if rz:
+                drop.update(range(rz[0], rz[1]))
+                notes.append(("page-number-removed", where,
+                              "footer page number %s (roman)" % rz[2]))
 
         # Build clean lines (skip dropped lines and ornaments)
         lines = []
@@ -626,6 +738,7 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
             t = fix_midline_hyphens(t, where, notes, inline)
             t = fix_quotes(t, where, notes)
             t = re.sub(r"\s+", " ", t).strip()
+            t = drop_scanner_debris(t)
             if t:
                 paragraphs.append(t)
 
@@ -648,6 +761,9 @@ def normalize_pages(pages: list[dict], title: str = "", author: str = "", settin
         norm["ocr_quality"] = orig.get("ocr_quality")
         norm["action"] = orig.get("action")
         norm["reason"] = orig.get("reason")
+        norm["norm_notes"] = [n for n in notes if n[1] == f"pdf p.{norm['page']}"]
+        norm["heading_notes"] = orig.get("heading_notes", [])
+        norm["cross_page_notes"] = orig.get("cross_page_notes", [])
 
     return normalized_pages, notes
 
@@ -674,6 +790,67 @@ def _strip_leading_heading(text: str, ch: dict) -> str:
             continue
         break          # first mixed-case word: narration starts here
     return " ".join(tokens[i:]) or text
+
+
+def strip_heading_lines(pages: list[dict], chapters: list[dict] | None) -> tuple[list[dict], list[tuple]]:
+    """Remove the detected heading block from each chapter's opening page.
+
+    Detection runs on raw line structure; this consumes exactly those lines
+    before normalization, so no part of a multi-line heading survives into
+    the EPUB body or a body segment (issue #218 reopened).
+    """
+    spans: dict[int, list[tuple[int, int]]] = {}
+    for ch in chapters or []:
+        start, end = ch.get("heading_line"), ch.get("heading_end_line")
+        page_num = ch.get("heading_page", ch.get("start_page"))
+        if page_num is None or not isinstance(start, int) or not isinstance(end, int):
+            continue
+        if start < 0 or end <= start:
+            continue
+        spans.setdefault(page_num, []).append((start, end))
+
+    notes: list[tuple] = []
+    cleaned: list[dict] = []
+    owner: dict[int, dict] = {}
+    for ch in chapters or []:
+        for page_num in ch.get("pages", []):
+            owner.setdefault(page_num, ch)
+    for page in pages:
+        page_num = page.get("page")
+        ch = owner.get(page_num)
+        ranges = spans.get(page_num, [])
+        lines = (page.get("text") or "").split("\n")
+        if ch and not ranges:
+            # Repeated section heading / running header on a continuation
+            # page: leading short lines opening with this chapter's name.
+            keyword = (ch.get("label") or ch.get("title") or "").casefold().split()
+            first = next((line for line in lines if line.strip()), "")
+            if keyword and first.casefold().strip().startswith(keyword[0]):
+                end = 0
+                for i, line in enumerate(lines):
+                    if len(line) > 25 and any(c.islower() for c in line):
+                        break
+                    end = i + 1
+                if end:
+                    ranges = [(0, end)]
+        if not ranges:
+            cleaned.append(page)
+            continue
+        drop = set()
+        for start, end in ranges:
+            drop.update(range(start, min(end, len(lines))))
+        kept = [drop_scanner_debris(line) for i, line in enumerate(lines) if i not in drop]
+        out = dict(page)
+        out["text"] = "\n".join(line for line in kept if line)
+        note = (
+            "heading-removed",
+            f"pdf p.{page_num}",
+            "chapter heading block (spoken header is added in the script)",
+        )
+        notes.append(note)
+        out["heading_notes"] = [note]
+        cleaned.append(out)
+    return cleaned, notes
 
 
 def remove_chapter_headings(pages: list[dict], chapters: list[dict] | None) -> tuple[list[dict], list[tuple]]:
