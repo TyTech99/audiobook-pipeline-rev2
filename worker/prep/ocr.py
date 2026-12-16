@@ -100,8 +100,8 @@ def _ocr_line_geom(sorted_lines: list[dict], dpi: int) -> list[dict] | None:
     return lines
 
 
-def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
-    """Extract text from a single PyMuPDF page using Tesseract OCR.
+def ocr_page(page, dpi: int = 300, language: str = "eng", clip=None) -> dict:
+    """Extract text from a single PyMuPDF page (or clipped half-spread) using Tesseract OCR.
 
     Uses Tesseract's built-in block/paragraph/line structure to preserve
     line breaks, and word positions to preserve paragraph indentation as
@@ -112,6 +112,7 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
         page: A PyMuPDF page object.
         dpi: Resolution for rendering the page image.
         language: Tesseract language code (e.g., 'eng', 'deu', 'spa').
+        clip: Optional fitz.Rect to render/OCR only a sub-region (e.g. half of a 2-up spread).
 
     Returns:
         Dictionary with:
@@ -129,8 +130,8 @@ def ocr_page(page, dpi: int = 300, language: str = "eng") -> dict:
         import pytesseract
         from PIL import Image
 
-        # Render page to image at specified DPI
-        mat = page.get_pixmap(dpi=dpi)
+        # Render page (or clipped half-spread) to image at specified DPI
+        mat = page.get_pixmap(dpi=dpi, clip=clip) if clip is not None else page.get_pixmap(dpi=dpi)
         img_data = mat.tobytes("png")
         img = Image.open(io.BytesIO(img_data))
 

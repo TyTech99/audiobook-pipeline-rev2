@@ -20,7 +20,151 @@ import fitz  # PyMuPDF
 logger = logging.getLogger(__name__)
 
 
-def _page_line_geom(page) -> list[dict] | None:
+# Landscape aspect ratio threshold for detecting 2-up (double-page spread) scans.
+# Standard US Letter 2-up (11"x8.5" = 792x612 pt) has ratio 1.294.
+_TWO_UP_ASPECT_RATIO = 1.15
+
+# Embedded-text quality thresholds for detecting corrupted scanner OCR layers.
+# Clean English prose typically scores >= 0.92 dictionary share and < 0.02 junk tokens.
+# Because re-OCR only replaces embedded text when the new OCR scores better,
+# triggering at < 0.88 catches degraded scanner layers (0.73-0.87) safely.
+_GARBLED_DICT_SHARE_THRESHOLD = 0.88
+_GARBLED_JUNK_RATIO_THRESHOLD = 0.05
+_GARBLED_SHORT_LINE_RATIO_THRESHOLD = 0.35
+_GARBLED_MIN_TOKENS = 15
+
+# Tokens with OCR symbol corruption inside/touching letters (e.g. "$ho", "tha{", "Universil]"),
+# digit/letter collisions (e.g. "responsibili4t", "t4t", "wu1"), or mid-word case switches
+# (e.g. "CoPYRICHT", "ertetLsion").
+_OCR_SYMBOL_CORRUPTION_RE = re.compile(r"[A-Za-z][\[\]{}\\|$~^`_]|[\[\]{}\\|$~^`_][A-Za-z]")
+_OCR_DIGIT_LETTER_RE = re.compile(r"(?=\w*\d)(?=\w*[A-Za-z])\w+")
+_OCR_MID_CASE_RE = re.compile(r"[a-z][A-Z][a-z]|[A-Z]{2,}[a-z][A-Z]")
+
+
+def _junk_token_ratio(text: str) -> float:
+    """Fraction of whitespace tokens showing clear OCR character corruption."""
+    tokens = text.split()
+    if not tokens:
+        return 0.0
+    junk = 0
+    for tok in tokens:
+        if (
+            _OCR_SYMBOL_CORRUPTION_RE.search(tok)
+            or _OCR_DIGIT_LETTER_RE.fullmatch(tok.strip(".,;:!?\"'()"))
+            or _OCR_MID_CASE_RE.search(tok)
+        ):
+            junk += 1
+    return junk / len(tokens)
+
+
+def _short_line_ratio(text: str) -> float:
+    """Fraction of non-empty lines that are 1-4 chars (vertical margin/gutter OCR fragmentation)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 10:
+        return 0.0
+    short = sum(1 for ln in lines if len(ln) <= 4)
+    return short / len(lines)
+
+
+def is_garbled_embedded_text(text: str, language: str = "eng") -> bool:
+    """Return True if an embedded PDF text layer looks like severely corrupted OCR.
+
+    Used only on pages that also carry scanned raster images so born-digital
+    PDFs with technical jargon or equations are never falsely re-OCR'd.
+    """
+    tokens = text.split()
+    if len(tokens) < _GARBLED_MIN_TOKENS:
+        return False
+
+    if _junk_token_ratio(text) >= _GARBLED_JUNK_RATIO_THRESHOLD:
+        return True
+
+    if _short_line_ratio(text) >= _GARBLED_SHORT_LINE_RATIO_THRESHOLD:
+        return True
+
+    from worker.prep import dicts
+
+    try:
+        share = dicts.share(text, language)
+    except (FileNotFoundError, ValueError, PermissionError, OSError):
+        return False
+    return share < _GARBLED_DICT_SHARE_THRESHOLD
+
+
+def _is_better_text(candidate: str, original: str, language: str = "eng") -> bool:
+    """Return True if candidate OCR text is higher quality than original embedded text."""
+    if not candidate.strip():
+        return False
+    from worker.prep import dicts
+
+    try:
+        cand_share = dicts.share(candidate, language)
+        orig_share = dicts.share(original, language)
+        if abs(cand_share - orig_share) >= 0.03:
+            return cand_share > orig_share
+    except (FileNotFoundError, ValueError, PermissionError, OSError):
+        pass
+    return _junk_token_ratio(candidate) < _junk_token_ratio(original)
+
+
+def _is_2up_document(doc, start_idx: int, end_idx: int) -> bool:
+    """Return True if the page range is predominantly landscape 2-up spreads."""
+    count = end_idx - start_idx
+    if count <= 0:
+        return False
+    landscape = 0
+    for idx in range(start_idx, end_idx):
+        rect = doc[idx].rect
+        if rect.height > 0 and (rect.width / rect.height) >= _TWO_UP_ASPECT_RATIO:
+            landscape += 1
+    return (landscape / count) >= 0.5
+
+
+def _page_is_2up_spread(page, is_2up_doc: bool) -> bool:
+    """Return True if this individual page should be split into left/right halves."""
+    if not is_2up_doc:
+        return False
+    rect = page.rect
+    if rect.height <= 0 or (rect.width / rect.height) < _TWO_UP_ASPECT_RATIO:
+        return False
+    # Scanned 2-up spread: has an embedded image spanning the landscape page.
+    if page.get_images(full=True):
+        return True
+    # Digital 2-up spread: text blocks on both left and right halves, few crossing center.
+    mid = (rect.x0 + rect.x1) / 2.0
+    margin = rect.width * 0.04
+    left_blocks = 0
+    right_blocks = 0
+    crossing_blocks = 0
+    for b in page.get_text("blocks"):
+        if len(b) >= 7 and b[6] == 0 and str(b[4]).strip():
+            x0, x1 = b[0], b[2]
+            if x1 <= mid + margin:
+                left_blocks += 1
+            elif x0 >= mid - margin:
+                right_blocks += 1
+            else:
+                crossing_blocks += 1
+    return left_blocks >= 1 and right_blocks >= 1 and crossing_blocks <= max(1, (left_blocks + right_blocks) // 4)
+
+
+def _page_slices(doc, start_idx: int, end_idx: int) -> list[tuple[int, str | None, fitz.Rect | None]]:
+    """Build the ordered list of logical page slices (pdf_idx, side, clip_rect)."""
+    is_2up_doc = _is_2up_document(doc, start_idx, end_idx)
+    slices: list[tuple[int, str | None, fitz.Rect | None]] = []
+    for idx in range(start_idx, end_idx):
+        page = doc[idx]
+        if _page_is_2up_spread(page, is_2up_doc):
+            r = page.rect
+            mid = (r.x0 + r.x1) / 2.0
+            slices.append((idx, "left", fitz.Rect(r.x0, r.y0, mid, r.y1)))
+            slices.append((idx, "right", fitz.Rect(mid, r.y0, r.x1, r.y1)))
+        else:
+            slices.append((idx, None, None))
+    return slices
+
+
+def _page_line_geom(page, clip=None) -> list[dict] | None:
     """Per-line geometry from PyMuPDF's dict extraction (COS ask A32, #175).
 
     Returns a list parallel to the page's text lines: each entry is
@@ -33,9 +177,10 @@ def _page_line_geom(page) -> list[dict] | None:
     the text-only path.
     """
     try:
-        d = page.get_text("dict")
+        d = page.get_text("dict", clip=clip) if clip is not None else page.get_text("dict")
     except Exception:  # noqa: BLE001 - geometry is best-effort; never break parsing
         return None
+    x_offset = clip.x0 if clip is not None else 0.0
     lines = []
     for block in d.get("blocks", []):
         if block.get("type") != 0:  # 0 = text block
@@ -47,7 +192,7 @@ def _page_line_geom(page) -> list[dict] | None:
             text = "".join(s.get("text", "") for s in spans)
             if not text.strip():
                 continue
-            xs = [s["bbox"][0] for s in spans if s.get("bbox")]
+            xs = [s["bbox"][0] - x_offset for s in spans if s.get("bbox")]
             ys = [s["bbox"][1] for s in spans if s.get("bbox")]
             sizes = [s.get("size", 0) for s in spans]
             if not xs or not ys:
@@ -126,39 +271,71 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
             tmp_file.write_text(_json.dumps(page_data))
             tmp_file.rename(cp_file)
 
-    for page_num in range(start_idx, end_idx):
+    slices = _page_slices(doc, start_idx, end_idx)
+    logical_count = len(slices)
+    has_spreads = any(side is not None for _, side, _ in slices)
+    if has_spreads:
+        logger.info(
+            "Detected 2-up spread PDF: splitting %d PDF pages into %d logical pages",
+            page_count,
+            logical_count,
+        )
+
+    for logical_idx, (pdf_idx, side, clip) in enumerate(slices):
+        checkpoint_key = logical_idx if has_spreads else pdf_idx
+        logical_page_num = (logical_idx + 1) if has_spreads else (pdf_idx + 1)
+
         # Check if this page has a valid checkpoint
-        if page_num in checkpoints:
-            page_data = checkpoints[page_num]
+        if checkpoint_key in checkpoints:
+            page_data = checkpoints[checkpoint_key]
             pages.append(page_data)
             # A resumed job must still report that OCR ran: the counter is
             # rebuilt from the checkpointed page records (#126 ocr_used).
             if page_data.get("ocr_quality"):
                 ocr_count += 1
-            logger.debug("Page %d loaded from checkpoint", page_num + 1)
+            logger.debug("Page %d loaded from checkpoint", logical_page_num)
             if progress_callback:
-                progress_callback(page_num + 1 - start_idx, page_count)
+                progress_callback(logical_idx + 1, logical_count)
             continue
 
-        page = doc[page_num]
-        text = page.get_text("text").strip()
+        page = doc[pdf_idx]
+        text = (page.get_text("text", clip=clip) if clip is not None else page.get_text("text")).strip()
         # COS ask A32 (#175): carry per-line geometry so normalize_pages can
         # decide headers on font size and vertical position. get_text("text")
         # alone throws both away; get_text("dict") gives spans with bbox+size.
-        geom = _page_line_geom(page) if text else None
+        geom = _page_line_geom(page, clip=clip) if text else None
         images = page.get_images(full=True)
         ocr_quality = None
         ocr_result = None
         cleanup_record = None
 
-        # If no text layer and OCR is enabled, try OCR
-        if not text and use_ocr:
+        # Detect scanned PDFs with a severely corrupted embedded OCR layer
+        # (e.g. old Canon scanner text layers) so we re-OCR from the image
+        # instead of blindly shipping gibberish.
+        garbled_embedded = bool(
+            text and images and use_ocr and is_garbled_embedded_text(text, language)
+        )
+        if garbled_embedded:
+            logger.info(
+                "Page %d%s embedded text appears garbled (junk=%.2f); attempting re-OCR",
+                pdf_idx + 1,
+                f" ({side})" if side else "",
+                _junk_token_ratio(text),
+            )
+
+        # If no text layer (or garbled scanner text layer) and OCR is enabled, try OCR
+        if (not text or garbled_embedded) and use_ocr:
             from worker.prep import ocr
             from worker.prep import ocr_cleanup
 
-            ocr_result = ocr.ocr_page(page, dpi=ocr_dpi, language=language)
-            text = ocr_result["text"]
-            if text:
+            candidate = ocr.ocr_page(page, dpi=ocr_dpi, language=language, clip=clip)
+            cand_text = candidate["text"]
+            use_candidate = bool(cand_text) and (
+                not garbled_embedded or _is_better_text(cand_text, text, language)
+            )
+            if use_candidate:
+                ocr_result = candidate
+                text = cand_text
                 # COS ask A33 (#175): an OCR'd page carries no embedded text
                 # layer, so _page_line_geom has nothing to read. Its word boxes
                 # DO have position and size; ocr_page turns them into the same
@@ -166,7 +343,6 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
                 # code path for scanned and born-digital pages alike.
                 geom = ocr_result.get("geom")
 
-            if text:
                 ocr_count += 1
                 ocr_quality = ocr_cleanup.judge_ocr_quality(ocr_result, ocr_settings)
 
@@ -174,7 +350,7 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
                 if not ocr_quality["passed"] and llm_client and ocr_settings.llm_cleanup_enabled:
                     logger.info(
                         "Page %d OCR quality poor (%s), attempting LLM cleanup",
-                        page_num + 1,
+                        logical_page_num,
                         ", ".join(ocr_quality["reasons"]),
                     )
                     import asyncio
@@ -182,18 +358,18 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
                     try:
                         cleaned = asyncio.run(
                             ocr_cleanup.cleanup_page_with_llm(
-                                llm_client, page_num + 1, text, ocr_quality, ocr_settings
+                                llm_client, logical_page_num, text, ocr_quality, ocr_settings
                             )
                         )
                         # Verify-and-revert (#65): accept only defect-attributed
                         # repairs; every other change returns to the OCR text.
                         cleaned, cleanup_record = ocr_cleanup.verify_cleanup(
-                            page_num + 1, text, cleaned, ocr_settings
+                            logical_page_num, text, cleaned, ocr_settings
                         )
                         if cleanup_record.get("kept"):
                             logger.info(
                                 "Page %d cleanup verified: %d kept, %d reverted%s",
-                                page_num + 1,
+                                logical_page_num,
                                 len(cleanup_record["kept"]),
                                 len(cleanup_record["reverted"]),
                                 " (structural revert)" if cleanup_record.get("structural_revert") else "",
@@ -201,21 +377,27 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
                         if cleaned != text:
                             text = cleaned
                             llm_cleanup_count += 1
-                            logger.info("Page %d LLM cleanup applied", page_num + 1)
+                            logger.info("Page %d LLM cleanup applied", logical_page_num)
                     except Exception as e:
-                        logger.warning("Page %d LLM cleanup failed: %s", page_num + 1, e)
+                        logger.warning("Page %d LLM cleanup failed: %s", logical_page_num, e)
 
                 logger.info(
                     "OCR used for page %d: %d chars, conf=%.1f, dict_share=%.2f%s",
-                    page_num + 1,
+                    logical_page_num,
                     len(text),
                     ocr_quality["confidence"],
                     ocr_quality["dict_share"],
                     " (LLM cleaned)" if llm_cleanup_count > 0 else "",
                 )
+            elif garbled_embedded:
+                logger.warning(
+                    "Re-OCR for garbled page %d%s did not improve on embedded text; keeping embedded text",
+                    pdf_idx + 1,
+                    f" ({side})" if side else "",
+                )
 
         page_data = {
-            "page": page_num + 1,
+            "page": logical_page_num,
             "text": text,
             "images": len(images),
             "ocr_quality": ocr_quality,
@@ -224,14 +406,17 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
             # COS ask A32 (#175): per-line geometry for header decisions.
             "geom": geom,
         }
+        if side is not None:
+            page_data["source_pdf_page"] = pdf_idx + 1
+            page_data["spread_side"] = side
         pages.append(page_data)
 
         # Save checkpoint for this page
-        save_checkpoint(page_num, page_data)
+        save_checkpoint(checkpoint_key, page_data)
 
         # Report progress every page (callback decides whether to actually report)
         if progress_callback:
-            progress_callback(page_num + 1 - start_idx, page_count)
+            progress_callback(logical_idx + 1, logical_count)
 
     metadata = doc.metadata or {}
     doc.close()
@@ -289,7 +474,7 @@ def pages_to_units(pages: list[dict]) -> list[dict]:
     for p in pages:
         units.append({
             "pdf_page": p["page"],
-            "half": None,
+            "half": p.get("spread_side"),
             "text": p["text"],
             "geom": p.get("geom"),
             "normalized": {},
