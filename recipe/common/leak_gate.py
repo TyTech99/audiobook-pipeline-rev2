@@ -44,6 +44,7 @@ __all__ = [
     "build_report_block",
     "check_transcript",
     "coverage_block",
+    "filter_needles_for_source",
     "judge",
     "judge_credit",
     "needle_counts",
@@ -357,6 +358,28 @@ def without_identity(needles: Sequence[Needle]) -> list[Needle]:
     is `judge_credit`'s question, not a leak.
     """
     return [n for n in needles if n.klass not in IDENTITY_CLASSES]
+
+
+def filter_needles_for_source(needles: Sequence[Needle], source_text: str) -> list[Needle]:
+    """Drop title/author needles that legitimately appear in a chapter's own text.
+
+    Prefaces, introductions, and epilogues frequently name the author or the
+    book title (e.g. 'Dr. Walter Russell was in the process of revising...').
+    System, style, direction, and reference needles are always retained.
+    """
+    if not source_text:
+        return list(needles)
+    src_joined = " ".join(words_of(source_text))
+    if not src_joined:
+        return list(needles)
+    out: list[Needle] = []
+    for n in needles:
+        if n.klass in IDENTITY_CLASSES:
+            needle_joined = " ".join(words_of(n.text))
+            if needle_joined and needle_joined in src_joined:
+                continue
+        out.append(n)
+    return out
 
 
 # ---------------------------------------------------------------------------
