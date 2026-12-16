@@ -148,7 +148,9 @@ def mastering_filter() -> str:
     af = f"loudnorm=I={i}:TP={tp}:LRA={lra}"
     if linear:
         af += ":linear=true"
-    af += f",aresample={freq}"
+    # Post-resample ceiling (-3.8 dBFS, level=false) absorbs resampling and AAC
+    # inter-sample overshoot so the packaged M4B stays <= -3.0 dBTP (ACX).
+    af += f",aresample={freq},alimiter=limit=0.645:level=false"
     return af
 
 
