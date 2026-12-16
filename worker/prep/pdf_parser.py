@@ -513,17 +513,28 @@ def detect_chapters(pages: list[dict], fm_sections: dict[int, str] | None = None
     from worker.prep import structure
 
     fm_map = fm_sections if fm_sections is not None else fm.classify_frontmatter(pages)
-    scan_pages = [p for p in pages if fm_map.get(p["page"]) != "frontmatter-toc"]
+    toc_pages = [p for p in pages if fm_map.get(p["page"]) == "frontmatter-toc"]
+    if not toc_pages:
+        # Fallback: detect printed TOC pages in the opening frontmatter window by
+        # dot-leader density even when the heading ('Contents') had OCR noise (#39).
+        fm_limit = min(20, max(5, len(pages) // 5))
+        toc_pages = [
+            p for p in pages[:fm_limit]
+            if sum(1 for ln in (p.get("text") or "").split("\n") if structure.TOC_ENTRY_RE.match(ln)) >= 3
+        ]
+    toc_page_nums = {p["page"] for p in toc_pages}
+    scan_pages = [p for p in pages if p["page"] not in toc_page_nums]
+    toc_entries = structure.parse_toc_entries(toc_pages) if toc_pages else []
 
     units = pages_to_units(scan_pages)
     try:
-        heads = structure.find_headings(units)
+        heads = structure.find_headings(units, toc_entries=toc_entries)
         if heads:
             chapters = []
             for k, h in enumerate(heads):
                 if k + 1 < len(heads):
                     nh = heads[k + 1]
-                    last_unit = nh["unit"] - 1
+                    last_unit = max(h["unit"], nh["unit"] - 1)
                 else:
                     last_unit = len(units) - 1
                 title = h.get("title") or f"Chapter {h['number']}"
