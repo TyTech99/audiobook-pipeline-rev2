@@ -7,6 +7,9 @@ job 8c1ed588 got wrong.
 from __future__ import annotations
 
 import io
+import re
+import uuid
+import zipfile
 
 import pytest
 from PIL import Image, ImageStat
@@ -293,3 +296,83 @@ def test_extracted_cover_shadow_detail_is_lifted():
     enhanced = Image.open(io.BytesIO(cover_mod.enhance_cover_legibility(buf.getvalue()))).convert("L")
     before = Image.open(io.BytesIO(buf.getvalue())).convert("L")
     assert ImageStat.Stat(enhanced).stddev > 2 * ImageStat.Stat(before).stddev
+
+
+# ---------------------------------------------------------------------------
+# Real UUID identifier + validator (commit 1)
+# ---------------------------------------------------------------------------
+
+from worker.prep.epub_builder import build_epub as _build_epub  # noqa: E402
+
+_OPF_ID_RE = re.compile(r'<dc:identifier[^>]*>([^<]+)</dc:identifier>')
+_NCX_UID_RE = re.compile(r'<meta name="dtb:uid" content="([^"]+)"')
+
+
+def _minimal_epub(title: str = "Preserving Food Without Freezing", author: str = "Isea Jensen",
+                  language: str = "en") -> bytes:
+    pages = [{"page": 1, "text": "Body text for this book is here."}]
+    chapters = [{"number": 1, "title": "Chapter One", "section": "chapter-1", "pages": [1]}]
+    return _build_epub(title, author, language, pages, chapters)
+
+
+def _epub_entry(epub: bytes, suffix: str) -> str:
+    with zipfile.ZipFile(io.BytesIO(epub)) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(suffix))
+        return zf.read(name).decode("utf-8")
+
+
+def _rewrite_epub(epub: bytes, replacements: dict[str, str]) -> bytes:
+    src = zipfile.ZipFile(io.BytesIO(epub))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            blob = replacements.get(info.filename, src.read(info.filename))
+            if info.filename == "mimetype":
+                dst.writestr(zipfile.ZipInfo("mimetype"), blob, zipfile.ZIP_STORED)
+            else:
+                dst.writestr(info.filename, blob)
+    return buf.getvalue()
+
+
+def test_epub_identifier_is_real_uuid_and_matches_ncx():
+    epub = _minimal_epub()
+    opf = _epub_entry(epub, ".opf")
+    ncx = _epub_entry(epub, ".ncx")
+    opf_id = _OPF_ID_RE.search(opf).group(1)
+    ncx_uid = _NCX_UID_RE.search(ncx).group(1)
+    assert opf_id.startswith("urn:uuid:")
+    uuid.UUID(opf_id[len("urn:uuid:"):])
+    assert opf_id == ncx_uid
+    assert worker_mod.validate_epub_bytes(epub) == []
+
+
+def test_epub_identifier_is_deterministic():
+    first = _OPF_ID_RE.search(_epub_entry(_minimal_epub(), ".opf")).group(1)
+    second = _OPF_ID_RE.search(_epub_entry(_minimal_epub(), ".opf")).group(1)
+    other = _OPF_ID_RE.search(_epub_entry(_minimal_epub(title="Another Book"), ".opf")).group(1)
+    assert first == second
+    assert first != other
+
+
+def test_validate_epub_rejects_slug_identifier():
+    epub = _minimal_epub()
+    slug = "urn:uuid:Preserving-Food-Isea-Jensen"
+    opf = _epub_entry(epub, ".opf")
+    ncx = _epub_entry(epub, ".ncx")
+    old_id = _OPF_ID_RE.search(opf).group(1)
+    fixed = _rewrite_epub(epub, {
+        "OEBPS/content.opf": opf.replace(old_id, slug),
+        "OEBPS/toc.ncx": ncx.replace(old_id, slug),
+    })
+    errors = worker_mod.validate_epub_bytes(fixed)
+    assert any("not a valid UUID" in e for e in errors)
+
+
+def test_validate_epub_rejects_mismatched_ncx_uid():
+    epub = _minimal_epub()
+    ncx = _epub_entry(epub, ".ncx")
+    other = "urn:uuid:" + str(uuid.uuid4())
+    fixed = _rewrite_epub(epub, {"OEBPS/toc.ncx": _NCX_UID_RE.sub(
+        '<meta name="dtb:uid" content="%s"' % other, ncx)})
+    errors = worker_mod.validate_epub_bytes(fixed)
+    assert any("dtb:uid does not match" in e for e in errors)

@@ -104,6 +104,23 @@ def validate_epub_bytes(data: bytes) -> list[str]:
                     value = (element.text or "").strip() if element is not None else ""
                     if not value or value == placeholder:
                         errors.append(f"EPUB metadata has no real {tag}")
+                ident_el = root.find(f".//{dc}identifier")
+                identifier = (ident_el.text or "").strip() if ident_el is not None else ""
+                if not identifier.startswith("urn:uuid:"):
+                    errors.append("EPUB dc:identifier is not a urn:uuid identifier")
+                else:
+                    try:
+                        uuid.UUID(identifier[len("urn:uuid:"):])
+                    except ValueError:
+                        errors.append(f"EPUB dc:identifier is not a valid UUID: {identifier!r}")
+                for ncx_name in (n for n in names if n.endswith(".ncx")):
+                    ncx = ET.fromstring(zf.read(ncx_name))
+                    for meta in ncx.iter():
+                        if meta.tag.endswith("meta") and meta.get("name") == "dtb:uid":
+                            if (meta.get("content") or "").strip() != identifier:
+                                errors.append(
+                                    f"EPUB {ncx_name} dtb:uid does not match dc:identifier"
+                                )
     except Exception as exc:
         errors.append(f"EPUB is not a readable zip: {exc}")
     return errors

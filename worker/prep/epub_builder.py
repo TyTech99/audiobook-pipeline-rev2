@@ -9,6 +9,7 @@ uses epub:type.
 from __future__ import annotations
 
 import io
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
@@ -28,7 +29,7 @@ def build_epub(
     cover: bytes | None = None,
 ) -> bytes:
     """Build a valid EPUB 3 from parsed pages and chapters."""
-    identifier = _identifier(title, author)
+    identifier = _identifier(title, author, language)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # mimetype must be the first, uncompressed entry.
@@ -46,8 +47,13 @@ def build_epub(
     return buf.getvalue()
 
 
-def _identifier(title: str, author: str) -> str:
-    return f"urn:uuid:{title.replace(' ', '-')}-{author.replace(' ', '-')}"
+def _identifier(title: str, author: str, language: str) -> str:
+    """Stable urn:uuid identifier for this book (issue #218).
+
+    A real UUID (RFC 4122 name-based) rather than a title/author slug: the
+    slug was not a UUID at all and broke readers that parse dc:identifier.
+    """
+    return f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'{title}|{author}|{language}')}"
 
 
 def _container_xml() -> str:
