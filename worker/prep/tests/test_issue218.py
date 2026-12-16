@@ -376,3 +376,45 @@ def test_validate_epub_rejects_mismatched_ncx_uid():
         '<meta name="dtb:uid" content="%s"' % other, ncx)})
     errors = worker_mod.validate_epub_bytes(fixed)
     assert any("dtb:uid does not match" in e for e in errors)
+
+
+# ---------------------------------------------------------------------------
+# OCR spaced-letter runs collapse into words, never one blob (commit 2)
+# ---------------------------------------------------------------------------
+
+from worker.prep.textutils import collapse_spaced_letters  # noqa: E402
+
+
+def test_spaced_letters_uppercase_multiword_preserves_word_boundaries():
+    text = "E  H E N  W E  A S K E D  T H E  R E A D E R S"
+    out = collapse_spaced_letters(text)
+    assert out == "E HEN WE ASKED THE READERS"
+    assert "EHENWEASKEDTHEREADERS" not in out
+
+
+def test_spaced_letters_lowercase_run_segments_into_words():
+    assert collapse_spaced_letters("m e t h o d s o f food preservation") == (
+        "methods of food preservation"
+    )
+
+
+def test_spaced_letters_short_debris_joins():
+    assert collapse_spaced_letters("G A M") == "GAM"
+    assert collapse_spaced_letters("N A R") == "NAR"
+
+
+def test_spaced_letters_leaves_initials_and_single_words_alone():
+    text = "J. R. R. Tolkien wrote that I am a reader."
+    assert collapse_spaced_letters(text) == text
+
+
+def test_spaced_letters_long_unknown_run_is_not_glued_into_a_blob():
+    text = "X Q Z W K V B D F J M N P T R S L"
+    assert collapse_spaced_letters(text) == text
+
+
+def test_join_lines_collapses_spaced_letters_before_whitespace_narrowing():
+    from worker.prep import cleanup
+
+    para = [{"text": "E  H E N  W E  A S K E D  T H E  R E A D E R S", "where": "pdf p.1", "indent": 0}]
+    assert cleanup.join_lines(para, set(), []) == "E HEN WE ASKED THE READERS"

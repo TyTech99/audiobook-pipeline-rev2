@@ -325,7 +325,11 @@ def join_lines(para, inline, notes):
             text = text[:m.start()] + joined + f.group(2)
         else:
             text = text + " " + nxt
-    return re.sub(r"\s+", " ", text.replace(pdftext.SOFT_HYPHEN, "")).strip()
+    body = textutils.collapse_spaced_letters(
+        text.replace(pdftext.SOFT_HYPHEN, ""),
+        is_word=lambda w: w.lower() in inline,
+    )
+    return re.sub(r"\s+", " ", body).strip()
 
 
 ELISION = {"Tis", "Twas", "Twere", "Twill", "Twould"}
