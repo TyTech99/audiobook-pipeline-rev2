@@ -3,6 +3,7 @@ redis
 pyyaml
 pymupdf
 pillow
+numpy
 isbnlib
 pytesseract
 pyspellchecker

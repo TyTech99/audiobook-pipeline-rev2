@@ -12,7 +12,7 @@ import uuid
 import zipfile
 
 import pytest
-from PIL import Image, ImageStat
+from PIL import Image, ImageDraw, ImageStat
 
 from package_contract.contract import (
     PACKAGE_INVALID,
@@ -517,3 +517,44 @@ def test_frontmatter_headings_are_left_intact():
     }
     cleaned, _ = remove_chapter_headings([page], [ch])
     assert "Foreword to the New Edition" in cleaned[0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Local luminance contrast enhancement for multi-panel dark covers (commit 4)
+# ---------------------------------------------------------------------------
+
+
+def test_local_cover_enhancement_recovers_dark_panels_and_keeps_bright_panel():
+    w, h = 240, 320
+    img = Image.new("RGB", (w, h), (14, 24, 20))          # dark green panel
+    draw = ImageDraw.Draw(img)
+    for y in range(24, 190, 26):                          # low-contrast lettering
+        draw.rectangle([24, y, w - 24, y + 8], fill=(40, 48, 44))
+    draw.rectangle([0, 190, w, 232], fill=(16, 18, 34))   # dark blue panel
+    for y in range(200, 230, 10):
+        draw.rectangle([24, y, w - 24, y + 4], fill=(30, 34, 60))
+    draw.rectangle([0, 232, w, h], fill=(236, 232, 222))  # bright panel
+    for y in range(244, h - 8, 22):
+        draw.rectangle([24, y, w - 48, y + 6], fill=(18, 18, 18))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+
+    enhanced = Image.open(io.BytesIO(cover_mod.enhance_cover_legibility(buf.getvalue())))
+    before = Image.open(io.BytesIO(buf.getvalue())).convert("L")
+    after = enhanced.convert("L")
+
+    dark_before = ImageStat.Stat(before.crop((0, 0, w, 190)))
+    dark_after = ImageStat.Stat(after.crop((0, 0, w, 190)))
+    assert dark_after.stddev[0] > 1.5 * dark_before.stddev[0]
+
+    blue_before = ImageStat.Stat(before.crop((0, 190, w, 232)))
+    blue_after = ImageStat.Stat(after.crop((0, 190, w, 232)))
+    assert blue_after.stddev[0] > 1.5 * blue_before.stddev[0]
+
+    # Bright panel stays legible: paper still light, dark lettering still dark.
+    import numpy as np
+
+    bright_after = np.asarray(after.crop((0, 232, w, h)), dtype=float)
+    assert bright_after.mean() > 150
+    assert (bright_after > 180).mean() > 0.4
+    assert (bright_after < 120).mean() > 0.02

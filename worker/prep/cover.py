@@ -7,6 +7,7 @@ import re
 import zipfile
 
 import httpx
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 OPEN_LIBRARY_SEARCH = "https://openlibrary.org/search.json"
@@ -92,18 +93,40 @@ def extract_cover_from_epub(data: bytes) -> bytes | None:
     return None
 
 
-def enhance_cover_legibility(cover_bytes: bytes) -> bytes:
-    """Lift crushed shadow detail so a scanned cover's title/author can be read.
+def _box_mean(values: np.ndarray, radius: int) -> np.ndarray:
+    """Mean over a (2*radius+1) square window via an integral image."""
+    h, w = values.shape
+    pad = np.pad(values, ((radius, radius), (radius, radius)), mode="edge")
+    ii = np.cumsum(np.cumsum(pad, axis=0), axis=1)
+    ii = np.pad(ii, ((1, 0), (1, 0)), mode="constant")
+    k = 2 * radius + 1
+    total = ii[k:k + h, k:k + w] - ii[0:h, k:k + w] - ii[k:k + h, 0:w] + ii[0:h, 0:w]
+    return total / float(k * k)
 
-    Dark-on-dark print is common on older jackets (issue #218). A fixed gamma
-    curve lifts the shadows without changing any text; autocontrast is not
-    enough here because the white border dominates the histogram.
+
+def enhance_cover_legibility(cover_bytes: bytes) -> bytes:
+    """Recover crushed shadow detail so a scanned cover's title/author can be read.
+
+    Old jackets print dark text on dark panels (issue #218). A global gamma or
+    autocontrast leaves those panels crushed because one bright panel
+    dominates the histogram. Instead, normalise the luminance channel against
+    its *local* mean/std (tile-based, bounded gain): dark panels gain contrast
+    while bright panels stay unturned.
     """
     img = Image.open(io.BytesIO(cover_bytes))
     if img.mode != "RGB":
         img = img.convert("RGB")
-    lut = [round(255 * ((i / 255) ** 0.45)) for i in range(256)]
-    enhanced = img.point(lut * 3)
+    ycc = img.convert("YCbCr")
+    y_img, cb_img, cr_img = ycc.split()
+    y = np.asarray(y_img, dtype=np.float32)
+    radius = max(4, min(y.shape) // 16)
+    mean = _box_mean(y, radius)
+    variance = np.maximum(_box_mean(y * y, radius) - mean * mean, 0.0)
+    std = np.sqrt(variance)
+    gain = np.clip(45.0 / np.maximum(std, 8.0), 1.0, 3.0)
+    out = np.clip(mean + (y - mean) * gain, 0.0, 255.0)
+    out_y = Image.fromarray(out.astype(np.uint8), mode="L")
+    enhanced = Image.merge("YCbCr", (out_y, cb_img, cr_img)).convert("RGB")
     buf = io.BytesIO()
     enhanced.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
