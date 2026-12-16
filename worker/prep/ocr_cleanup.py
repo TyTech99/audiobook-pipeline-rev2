@@ -13,7 +13,18 @@ import re
 import string
 from dataclasses import dataclass, field
 
+from worker.prep.cleanup import DictionaryUnavailableError
+
 logger = logging.getLogger(__name__)
+
+
+def _page_fragment(text: str, limit: int = 60) -> str:
+    """First non-empty text fragment of a page, used in dictionary errors."""
+    for line in text.splitlines():
+        line = " ".join(line.split())
+        if line:
+            return line[:limit]
+    return ""
 
 
 @dataclass
@@ -89,8 +100,8 @@ def judge_ocr_quality(ocr_result: dict, settings: OcrQualitySettings) -> dict:
         reasons.append(f"low_confidence ({confidence:.1f} < {settings.min_confidence})")
 
     # Check dictionary share (the real measure from dicts.py — the same one
-    # the old pipeline used for its page quality check). Missing word list:
-    # warn once per call and pass this check rather than fail every page.
+    # the old pipeline used for its page quality check). A missing or
+    # unreadable word list fails prep with the named error (#227/#228).
     dict_share = _dictionary_share(text, settings.language)
     if dict_share < settings.min_dict_share:
         reasons.append(f"low_dict_share ({dict_share:.2f} < {settings.min_dict_share})")
@@ -125,9 +136,10 @@ def _dictionary_share(text: str, language: str = "eng") -> float:
     """Fraction of the text's words found in the language's word list.
 
     Uses dicts.py — the Debian word lists (wamerican-large et al.), the
-    same measure the old pipeline used for the page quality check. Falls
-    back to 1.0 with a warning when the word list is not installed, so a
-    missing dictionary disables the check instead of failing every page.
+    same measure the old pipeline used for the page quality check. A
+    missing, unreadable, or unsupported word list fails prep with the named
+    DictionaryUnavailableError (#227/#228) instead of silently passing the
+    check.
     """
     from worker.prep import dicts
 
@@ -135,9 +147,13 @@ def _dictionary_share(text: str, language: str = "eng") -> float:
         return 0.0
     try:
         return dicts.share(text, language)
-    except (FileNotFoundError, ValueError) as e:
-        logger.warning("dictionary share check unavailable: %s", e)
-        return 1.0
+    except (OSError, ValueError) as exc:
+        message = (
+            f"OCR text fragment {_page_fragment(text)!r}: "
+            f"dictionary unavailable for language {language!r}: {exc}"
+        )
+        logger.error(message)
+        raise DictionaryUnavailableError(message) from exc
 
 
 def needs_llm_cleanup(ocr_result: dict, settings: OcrQualitySettings) -> bool:
@@ -341,17 +357,20 @@ def declare_page_words(page_number: int, text: str, language: str = "eng") -> li
     adjudicates; nothing ships silently undeclared.
 
     Tokenization is dicts.py's (words of two letters or more) — the same
-    measure the dict-share gate uses, one definition. Missing word list:
-    warn once per call and declare nothing — same graceful degradation as
-    the dict-share check.
+    measure the dict-share gate uses, one definition. A missing or
+    unreadable word list fails prep with the named error (#227/#228).
     """
     from worker.prep import dicts
 
     try:
         dictionary = dicts.words(language)
-    except (FileNotFoundError, ValueError) as e:
-        logger.warning("word-level declaration unavailable: %s", e)
-        return []
+    except (OSError, ValueError) as exc:
+        message = (
+            f"page {page_number} text fragment {_page_fragment(text)!r}: "
+            f"dictionary unavailable for language {language!r}: {exc}"
+        )
+        logger.error(message)
+        raise DictionaryUnavailableError(message) from exc
     lowered = text.lower()
     counts: dict[str, int] = {}
     first_pos: dict[str, int] = {}
@@ -400,12 +419,8 @@ def repair_fragment_completions(pages: list[dict], language: str = "eng") -> lis
     """
     from worker.prep import dicts
 
-    try:
-        dictionary = dicts.words(language)
-    except (FileNotFoundError, ValueError) as e:
-        logger.warning("fragment completion unavailable: %s", e)
-        return []
-    sorted_words = sorted(dictionary)
+    dictionary = None
+    sorted_words: list[str] = []
     corpus_words = set()
     for p in pages:
         corpus_words.update(dicts.counted(p.get("text", "")))
@@ -430,6 +445,21 @@ def repair_fragment_completions(pages: list[dict], language: str = "eng") -> lis
         text = p.get("text", "")
         if not text:
             continue
+        if dictionary is None:
+            try:
+                dictionary = dicts.words(language)
+            except (OSError, ValueError) as exc:
+                fragment = next(
+                    (t for t in dicts.counted(text) if len(t) >= _MIN_FRAGMENT_LEN),
+                    _page_fragment(text),
+                )
+                message = (
+                    f"page {p.get('page')} fragment {fragment!r}: "
+                    f"dictionary unavailable for language {language!r}: {exc}"
+                )
+                logger.error(message)
+                raise DictionaryUnavailableError(message) from exc
+            sorted_words = sorted(dictionary)
         counts: dict[str, int] = {}
         for token in dicts.counted(text):
             if len(token) < _MIN_FRAGMENT_LEN or token in dictionary or token.split("'")[0] in dictionary:
@@ -521,11 +551,7 @@ def repair_joined_words(pages: list[dict], language: str = "eng") -> list[dict]:
     """
     from worker.prep import dicts
 
-    try:
-        dictionary = dicts.words(language)
-    except (FileNotFoundError, ValueError) as e:
-        logger.warning("joined-word repair unavailable: %s", e)
-        return []
+    dictionary = None
     corpus_words = set()
     for p in pages:
         corpus_words.update(dicts.counted(p.get("text", "")))
@@ -572,6 +598,20 @@ def repair_joined_words(pages: list[dict], language: str = "eng") -> list[dict]:
         text = p.get("text", "")
         if not text:
             continue
+        if dictionary is None:
+            try:
+                dictionary = dicts.words(language)
+            except (OSError, ValueError) as exc:
+                fragment = next(
+                    (t for t in dicts.counted(text) if len(t) >= _MIN_JOINED_LEN),
+                    _page_fragment(text),
+                )
+                message = (
+                    f"page {p.get('page')} fragment {fragment!r}: "
+                    f"dictionary unavailable for language {language!r}: {exc}"
+                )
+                logger.error(message)
+                raise DictionaryUnavailableError(message) from exc
         counts: dict[str, int] = {}
         for token in dicts.counted(text):
             if len(token) < _MIN_JOINED_LEN or token in dictionary or token.split("'")[0] in dictionary:
