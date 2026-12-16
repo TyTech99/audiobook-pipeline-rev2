@@ -418,3 +418,102 @@ def test_join_lines_collapses_spaced_letters_before_whitespace_narrowing():
 
     para = [{"text": "E  H E N  W E  A S K E D  T H E  R E A D E R S", "where": "pdf p.1", "indent": 0}]
     assert cleanup.join_lines(para, set(), []) == "E HEN WE ASKED THE READERS"
+
+
+# ---------------------------------------------------------------------------
+# Heading-label plausibility and duplicate heading guards (commit 3)
+# ---------------------------------------------------------------------------
+
+
+def test_garbage_book_line_does_not_trigger_a_section():
+    from worker.prep.structure import find_headings
+
+    units = [
+        {
+            "pdf_page": 1,
+            "half": None,
+            "text": "Book Came\n\nBody text of the section goes here and is long enough to be body.",
+            "geom": None,
+            "normalized": {},
+        }
+    ]
+    heads = find_headings(units)
+    assert not any(h.get("label", "").casefold() == "book came" for h in heads)
+
+
+def test_valid_book_division_still_splits():
+    from worker.prep.structure import find_headings
+
+    units = [
+        {
+            "pdf_page": 1,
+            "half": None,
+            "text": "BOOK ONE\n\nTHE OPENING\n\nThis body text is long enough to count as content here.",
+            "geom": None,
+            "normalized": {},
+        }
+    ]
+    heads = find_headings(units)
+    assert any(h.get("label") == "Book One" for h in heads)
+
+
+def test_foreword_subtitle_is_not_duplicated_in_body():
+    from worker.prep.cleanup import remove_chapter_headings
+
+    page = {
+        "page": 1,
+        "text": "Foreword to the New Edition\n\nBody text of the foreword goes here.",
+        "paragraphs": ["Foreword to the New Edition", "Body text of the foreword goes here."],
+    }
+    ch = {
+        "number": 1,
+        "title": "Foreword",
+        "label": "Foreword",
+        "section": "section-foreword",
+        "start_page": 1,
+        "end_page": 1,
+        "pages": [1],
+    }
+    cleaned, _ = remove_chapter_headings([page], [ch])
+    assert "Foreword to the New Edition" not in cleaned[0]["text"]
+    assert "Body text" in cleaned[0]["text"]
+
+
+def test_foreword_subtitle_is_not_spoken_twice():
+    pages = _pages((1, "Foreword to the New Edition\n\nBody text of the foreword."))
+    chapters = [
+        {
+            "number": 1,
+            "title": "Foreword",
+            "label": "Foreword",
+            "section": "section-foreword",
+            "start_page": 1,
+            "end_page": 1,
+            "pages": [1],
+        }
+    ]
+    script = build_narrator_script("j", "pdf", "f.pdf", "T", "A", "en", pages, chapters)
+    texts = [s["text"] for ch in script["chapters"] for s in ch["segments"]]
+    assert texts.count("Foreword.") == 1
+    assert not any("Foreword to the New Edition" in t for t in texts)
+
+
+def test_frontmatter_headings_are_left_intact():
+    from worker.prep.cleanup import remove_chapter_headings
+
+    page = {
+        "page": 1,
+        "text": "Foreword\n\nForeword to the New Edition\n\nBody text.",
+        "paragraphs": ["Foreword", "Foreword to the New Edition", "Body text."],
+    }
+    ch = {
+        "number": 0,
+        "title": "Frontmatter",
+        "section": "frontmatter",
+        "start_page": 1,
+        "end_page": 1,
+        "pages": [1],
+        "frontmatter": True,
+    }
+    cleaned, _ = remove_chapter_headings([page], [ch])
+    assert "Foreword to the New Edition" in cleaned[0]["text"]

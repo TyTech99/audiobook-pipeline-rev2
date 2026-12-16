@@ -30,7 +30,7 @@ UNNUMBERED_SECTION_RE = re.compile(
     r"^\s*(Introduction|Introductory Note|Note to the Reader|Preface|Author's Note|Author's Foreword|"
     r"Foreword|Prologue|Epilogue|Afterword|Coda|"
     r"Part\s+[IVXLC]+|Part\s+\d+|Part\s+[A-Z][a-z]*|"
-    r"Book\s+[IVXLC]+|Book\s+\d+|Book\s+[A-Z][a-z]*|"
+    r"Book\s+(?:[IVXLC]+|\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten)|"
     r"Appendix\s+[A-Z0-9]+|Appendix\s+[A-Z][a-z]*|"
     r"Interlude|Intermezzo|Prelude|Overture|Curtain|Raise|Drop|"
     r"Act\s+[IVXLC]+|Act\s+\d+|Act\s+[A-Z][a-z]*|"

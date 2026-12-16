@@ -243,6 +243,14 @@ def _heading_forms(ch: dict) -> set[str]:
     return {f for f in forms if f}
 
 
+def _title_case_subtitle(text: str) -> bool:
+    """True for a short title-cased heading continuation ('to the New Edition')."""
+    words = text.split()
+    if not words or len(words) > 8 or len(text) > 60 or re.search(r"[.!?]", text):
+        return False
+    return all(len(w) <= 3 or not w[0].islower() for w in words)
+
+
 def is_chapter_heading(text: str, ch: dict) -> bool:
     """True when body text is a heading already spoken as this chapter's header.
 
@@ -263,6 +271,10 @@ def is_chapter_heading(text: str, ch: dict) -> bool:
             # Only a short OCR-spaced tail is heading debris; ordinary prose
             # after the heading must stay in the body.
             if not tail or (debris and len(tail) <= 60):
+                return True
+        if clean.startswith(form + " "):
+            orig = re.sub(r"\s+", " ", text.strip())
+            if _title_case_subtitle(orig[len(form):].strip()):
                 return True
     return False
 
