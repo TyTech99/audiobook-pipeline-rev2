@@ -1,0 +1,24 @@
+# Example environment manifest. Copy to <alias>.yaml where alias is the
+# environment name, without this example file name.
+#
+# Machine keys are SSH/tailnet aliases. Role bindings reference host state
+# files only; never put secrets or env-file contents here.
+alias: dev
+
+machines:
+  vps:
+    repo: /home/ty/projects/audiobook-pipeline-rev2
+  "5060":
+    repo: /home/ty/projects/audiobook-pipeline-rev2
+
+roles:
+  coordinator:
+    machine: vps
+    state: /etc/audiobook/coordinator.yaml
+  node:
+    machine: "5060"
+    state: /etc/audiobook/node.yaml
+
+# Multi-machine environments require shared S3/MinIO storage.
+storage:
+  backend: s3
