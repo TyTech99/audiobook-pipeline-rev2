@@ -31,9 +31,12 @@ OpenCode loads this file automatically. Other tools should read it too.
 
 - Use `.opencode/skills/audiobook-deploy/SKILL.md` for build, deploy, and
   verification steps. Other agent systems can read the same file.
-- Deploy the exact commit that was tested. The OpenCode checkout and the target
+- Deploy the exact committed revision. The OpenCode checkout and the target
   host are separate filesystems; transfer by git, not by copying files between
   their checkouts.
+- A deploy updates the target and verifies it. Do not run tests as part of a
+  deploy unless the user asks; testing belongs to the fix workflow or a
+  separate request.
 - Use the CLI update commands. Do not manually rsync into `/opt/audiobook`.
 
 ## Tests

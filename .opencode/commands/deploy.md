@@ -1,5 +1,5 @@
 ---
-description: Build, test, and deploy the current change to a dev/test environment
+description: Update a dev/test environment to the current committed change
 agent: deploy
 ---
 

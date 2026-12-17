@@ -1,6 +1,6 @@
 ---
 name: audiobook-deploy
-description: Use when building, testing, deploying, or verifying audiobook-pipeline-rev2 on a dev/test environment
+description: Use when building, deploying, or verifying audiobook-pipeline-rev2 on a dev/test environment
 ---
 
 # Build, deploy, and verify
@@ -14,7 +14,7 @@ commands. Default alias is `5060`; read
 1. Confirm the target environment and read its card.
 2. Verify basic access and live state with read-only commands:
    `ssh <alias> hostname`, `ssh <alias> docker ps`, and the service status.
-3. The working change must be committed on a branch and pushed to `origin`.
+3. The revision to deploy must be committed on a branch and pushed to `origin`.
    Record the commit with `git rev-parse HEAD`.
 4. On the target host, fetch and create a detached worktree at that exact
    commit from the shared primary checkout. Do not edit or switch branches in
@@ -25,11 +25,8 @@ ssh <alias> 'git -C <primary-checkout> fetch origin'
 ssh <alias> 'git -C <primary-checkout> worktree add <primary-checkout>/.worktrees/deploy-<short-sha> --detach <full-sha>'
 ```
 
-## Test
-
-Run the relevant tests on the target host from the deploy worktree, using
-isolated Postgres and Redis as described in the `audiobook-issue` skill. Never
-point tests at live services. Do not deploy if tests fail.
+Do not run the test suite as part of a deploy unless the user asks for it.
+Testing belongs to the `audiobook-issue` workflow or a separate request.
 
 ## Deploy
 
@@ -69,9 +66,9 @@ config and env files untouched.
 ssh <alias> 'sudo sh -c "set -a; . /etc/audiobook/coordinator.env; set +a; cd <deploy-worktree>; ./deploy/accept-dev.sh"'
 ```
 
-4. Report the commit, deployed revision, test result, and verification output.
-   On failure, report the failing command and relevant logs. To roll back,
-   deploy the previous known-good commit with the same update command.
+4. Report the commit, deployed revision, and verification output. On failure,
+   report the failing command and relevant logs. To roll back, deploy the
+   previous known-good commit with the same update command.
 
 ## Guardrails
 

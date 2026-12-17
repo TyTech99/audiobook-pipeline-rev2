@@ -1,5 +1,5 @@
 ---
-description: Deploys audiobook-pipeline-rev2 builds to the dev/test environment
+description: Updates audiobook-pipeline-rev2 on the dev/test environment
 mode: primary
 permissions:
   - action: shell
