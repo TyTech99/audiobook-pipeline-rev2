@@ -25,8 +25,9 @@ ssh <alias> 'git -C <primary-checkout> fetch origin'
 ssh <alias> 'git -C <primary-checkout> worktree add <primary-checkout>/.worktrees/deploy-<short-sha> --detach <full-sha>'
 ```
 
-Do not run the test suite as part of a deploy unless the user asks for it.
-Testing belongs to the `audiobook-issue` workflow or a separate request.
+Do not run the full test suite as part of a deploy. The smoke checks below
+are part of deploy; full tests belong to the `audiobook-issue` workflow or a
+separate request.
 
 ## Deploy
 
@@ -51,14 +52,15 @@ Use the CLI update commands. Do not manually rsync into `/opt/audiobook`; see
 service, verifies the running image, and stamps `REVISION`. It leaves operator
 config and env files untouched.
 
-## Verify
+## Smoke checks
 
 1. Read the deployed revision and compare it with the deployed commit:
    `ssh <alias> 'cat /opt/audiobook/supervisor/REVISION'` (and the coordinator
    prefix if present).
 2. Confirm the service and container are running and healthy:
-   `ssh <alias> 'systemctl status audiobook-supervisor.service --no-pager'`
-   and `ssh <alias> 'docker ps --filter name=audiobook-supervisor'`.
+   `ssh <alias> 'systemctl status audiobook-supervisor.service --no-pager'`,
+   `ssh <alias> 'docker ps --filter name=audiobook-supervisor'`, and
+   `ssh <alias> 'docker inspect audiobook-supervisor --format "{{.State.Status}}"'`.
 3. If a coordinator is listening on the host, run the acceptance check with the
    operator key loaded server-side. Never print the key:
 
@@ -66,13 +68,14 @@ config and env files untouched.
 ssh <alias> 'sudo sh -c "set -a; . /etc/audiobook/coordinator.env; set +a; cd <deploy-worktree>; ./deploy/accept-dev.sh"'
 ```
 
-4. Report the commit, deployed revision, and verification output. On failure,
+4. Report the commit, deployed revision, and smoke check output. On failure,
    report the failing command and relevant logs. To roll back, deploy the
    previous known-good commit with the same update command.
 
 ## Guardrails
 
 - Dev/test hosts only. Get explicit human approval before any production deploy.
+- Do not run the full pytest suite during deploy unless the user asks.
 - Never print `/etc/audiobook/*.env` or other secrets in the conversation.
 - Do not edit `.github/`, `.hermes/`, `deploy/`, or `CODEOWNERS`.
 - Do not edit installed config or env files by hand; use the CLI update or apply

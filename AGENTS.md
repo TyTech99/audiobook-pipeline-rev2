@@ -34,9 +34,9 @@ OpenCode loads this file automatically. Other tools should read it too.
 - Deploy the exact committed revision. The OpenCode checkout and the target
   host are separate filesystems; transfer by git, not by copying files between
   their checkouts.
-- A deploy updates the target and verifies it. Do not run tests as part of a
-  deploy unless the user asks; testing belongs to the fix workflow or a
-  separate request.
+- A deploy updates the target and runs only lightweight smoke checks. Do not
+  run the full test suite as part of a deploy unless the user asks; testing
+  belongs to the fix workflow or a separate request.
 - Use the CLI update commands. Do not manually rsync into `/opt/audiobook`.
 
 ## Tests
