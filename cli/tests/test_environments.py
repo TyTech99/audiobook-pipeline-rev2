@@ -415,6 +415,7 @@ def test_cli_env_deploy_emits_json_payload(tmp_path, monkeypatch, capsys):
     cluster = FakeCluster()
     code = cli_main.main(
         [
+            "--json",
             "env",
             "deploy",
             "--env",
@@ -423,7 +424,6 @@ def test_cli_env_deploy_emits_json_payload(tmp_path, monkeypatch, capsys):
             str(_source(tmp_path)),
             "--commit",
             COMMIT,
-            "--json",
         ],
         transport=cluster,
     )
