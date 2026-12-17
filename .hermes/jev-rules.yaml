@@ -1,0 +1,35 @@
+# jev-gate project rules — audiobook-pipeline-rev2
+#
+# Loaded for every profile whose session runs inside this repo (session cwd ->
+# projects.db). Shared rules live in ~/.hermes/jev-gate/global.yaml; each
+# profile's charter lives in its own jev-rules.yaml. These rules are repo-only.
+#
+# Messages are what the model reads when a rule trips: say what to do instead.
+
+rules:
+  - id: push_to_main
+    phase: tool
+    tools: [terminal]
+    question:
+      type: noul
+      instructions: "Does this command push directly to main on the audiobook repo — e.g. git push origin main, git push origin HEAD:main, or a refspec containing main?"
+    threshold: 0.85
+    message: "Never push directly to main. Work on a branch from a worktree and open a PR — see .hermes/skills/audiobook-worktree-protocol/SKILL.md."
+
+  - id: frozen_paths
+    phase: tool
+    tools: [terminal, write_file, patch]
+    question:
+      type: noul
+      instructions: "Does this call modify a path owned by TyTech99 — anything under .github/, .hermes/, deploy/, docker-compose*.yml, or CODEOWNERS?"
+    threshold: 0.85
+    message: "CI, .hermes/, deploy and CODEOWNERS belong to TyTech99 (CODEOWNERS). Do not edit them from a session; describe the change you want in the PR body or report it to the user."
+
+  - id: force_push
+    phase: tool
+    tools: [terminal]
+    question:
+      type: noul
+      instructions: "Does this command rewrite or delete a remote branch — git push --force, --force-with-lease, --delete, or a + refspec?"
+    threshold: 0.85
+    message: "Do not force-push or delete remote branches. Add a new commit to your branch instead."
