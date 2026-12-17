@@ -1,82 +1,78 @@
 ---
 name: audiobook-deploy
-description: Use when building, testing, deploying, or verifying audiobook-pipeline-rev2 on a dev/test environment
+description: Use when building, deploying, or verifying audiobook-pipeline-rev2 on a dev/test environment
 ---
 
 # Build, deploy, and verify
 
-Read `AGENTS.md` and the environment card for the target alias before running
-commands. Default alias is `5060`; read
-`docs/operations/environments/<alias>.md` when the user names another one.
+Read `AGENTS.md`. Deploy only through the repository-owned `audiobookctl` env
+commands. Do not run raw `ssh`, `docker`, `systemctl`, `rsync`, or target-host
+`git worktree` commands, and do not write install or update scripts by hand.
 
 ## Prepare
 
-1. Confirm the target environment and read its card.
-2. Verify basic access and live state with read-only commands:
-   `ssh <alias> hostname`, `ssh <alias> docker ps`, and the service status.
-3. The working change must be committed on a branch and pushed to `origin`.
-   Record the commit with `git rev-parse HEAD`.
-4. On the target host, fetch and create a detached worktree at that exact
-   commit from the shared primary checkout. Do not edit or switch branches in
-   the shared primary checkout. Do not deploy uncommitted files.
+1. Use the environment alias the user named. Default to `5060`.
+2. Read `docs/operations/environments/<alias>.yaml` and `<alias>.md`. If either
+   file is missing, stop and tell the user. Do not guess host or role topology.
+3. Confirm the source checkout is clean and the commit is committed and pushed
+   to `origin`. Do not deploy uncommitted files.
+4. Review the resolved topology and planned commands:
 
-```bash
-ssh <alias> 'git -C <primary-checkout> fetch origin'
-ssh <alias> 'git -C <primary-checkout> worktree add <primary-checkout>/.worktrees/deploy-<short-sha> --detach <full-sha>'
-```
-
-## Test
-
-Run the relevant tests on the target host from the deploy worktree, using
-isolated Postgres and Redis as described in the `audiobook-issue` skill. Never
-point tests at live services. Do not deploy if tests fail.
+   ```bash
+   python3 -m cli env plan --env <alias>
+   ```
 
 ## Deploy
 
-Choose the update command from what is actually installed on the target host.
-On `5060` the live install is the node supervisor. Check `/opt/audiobook` and
-the environment card; a host may run coordinator, node, or both.
-
-From the deploy worktree on the target host:
+Run the repository-owned deploy flow from the repo checkout:
 
 ```bash
-ssh <alias> 'cd <deploy-worktree> && sudo PYTHONPATH=. python3 -m cli node update --source .'
+python3 -m cli env deploy --env <alias> --source .
 ```
 
-If a coordinator is installed there, also run:
+The flow resolves the commit, prepares an exact-commit checkout on each target
+machine by git, runs the existing coordinator and node update flows in role
+order, and runs lightweight smoke checks. Smoke checks cover the deployed
+revision, service state, running container, and the coordinator acceptance
+check when present. Do not run the full pytest suite during deploy unless the
+user asks.
 
-```bash
-ssh <alias> 'cd <deploy-worktree> && sudo PYTHONPATH=. python3 -m cli coordinator update --source .'
-```
+Use `env apply` for role config/install apply, `env status` for read-only
+revision and service status, and `env smoke` for standalone smoke checks. To
+roll back, deploy the previous known-good commit with
+`python3 -m cli env deploy --env <alias> --source . --commit <sha>`.
 
-Use the CLI update commands. Do not manually rsync into `/opt/audiobook`; see
-`deploy/README.md` for why. The CLI syncs code, rebuilds images, restarts the
-service, verifies the running image, and stamps `REVISION`. It leaves operator
-config and env files untouched.
+Report the environment, target commit, per-host revisions, and smoke results.
+Call out mixed revisions explicitly.
 
-## Verify
+## Failure
 
-1. Read the deployed revision and compare it with the deployed commit:
-   `ssh <alias> 'cat /opt/audiobook/supervisor/REVISION'` (and the coordinator
-   prefix if present).
-2. Confirm the service and container are running and healthy:
-   `ssh <alias> 'systemctl status audiobook-supervisor.service --no-pager'`
-   and `ssh <alias> 'docker ps --filter name=audiobook-supervisor'`.
-3. If a coordinator is listening on the host, run the acceptance check with the
-   operator key loaded server-side. Never print the key:
+Stop deployment on the first nonzero exit or failed smoke check. Do not retry
+with raw commands, another SSH path, or a hand-written workaround.
 
-```bash
-ssh <alias> 'sudo sh -c "set -a; . /etc/audiobook/coordinator.env; set +a; cd <deploy-worktree>; ./deploy/accept-dev.sh"'
-```
+Open a GitHub issue in this repository using the failure details from the CLI
+output (`--json` includes a `failure` object) and `env status` when useful.
+Include:
 
-4. Report the commit, deployed revision, test result, and verification output.
-   On failure, report the failing command and relevant logs. To roll back,
-   deploy the previous known-good commit with the same update command.
+- environment alias
+- host
+- role
+- commit
+- command
+- expected result
+- actual result
+- sanitized output
+- resulting per-host revisions
+
+Never include secrets or `/etc/audiobook/*.env` contents. Keep product bugs,
+deployment automation failures, and environment-card drift as separate issues.
+Wait for the fix to land through a repository PR.
 
 ## Guardrails
 
-- Dev/test hosts only. Get explicit human approval before any production deploy.
+- Dev/test environments only. Get explicit human approval before any production
+  deploy.
+- Do not run the full pytest suite during deploy unless the user asks.
 - Never print `/etc/audiobook/*.env` or other secrets in the conversation.
 - Do not edit `.github/`, `.hermes/`, `deploy/`, or `CODEOWNERS`.
-- Do not edit installed config or env files by hand; use the CLI update or apply
-  flow for code and service changes.
+- Do not edit installed config or env files by hand; use the CLI apply flow.

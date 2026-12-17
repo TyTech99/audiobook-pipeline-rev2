@@ -46,6 +46,13 @@ from cli._flows.config import (
     render_node_env,
     resolve_llm_config,
 )
+from cli._flows.environment import (
+    apply_environment,
+    deploy_environment,
+    plan_environment,
+    smoke_environment,
+    status_environment,
+)
 from cli._flows.install import (
     apply_coordinator,
     apply_node,
@@ -85,6 +92,8 @@ __all__ = [
     "install_standalone", "invite_node", "_install_coordinator_files",
     "_install_supervisor_files",
     "_coordinator_unit", "_node_task", "_node_unit", "_facade",
+    "apply_environment", "deploy_environment", "plan_environment",
+    "smoke_environment", "status_environment",
 ]
 
 

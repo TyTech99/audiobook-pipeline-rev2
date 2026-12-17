@@ -4,19 +4,26 @@ import argparse
 import json
 import sys
 
+from cli.environments import EnvironmentConfigError, load_environment
 from cli.flows import (
     apply_coordinator,
+    apply_environment,
     apply_node,
+    deploy_environment,
     install_coordinator,
     install_node,
     install_standalone,
     invite_node,
+    plan_environment,
+    smoke_environment,
+    status_environment,
     uninstall_coordinator,
     uninstall_node,
     update_role,
 )
 from cli.realhost import detect_host
 from cli.state import load_state
+from cli.transport import SshTransport
 
 
 class LiveApi:
@@ -92,7 +99,7 @@ def _emit(messages: list[str], payload: dict, as_json: bool) -> int:
     return int(payload.get("code", 0))
 
 
-def main(argv: list[str] | None = None, host=None, api=None) -> int:
+def main(argv: list[str] | None = None, host=None, api=None, transport=None) -> int:
     parser = argparse.ArgumentParser(prog="audiobookctl")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="group", required=True)
@@ -136,9 +143,26 @@ def main(argv: list[str] | None = None, host=None, api=None) -> int:
     sinstall.add_argument("--state", required=True)
     sinstall.add_argument("--force", action="store_true", help="Force redeploy even if unchanged")
 
+    env = sub.add_parser("env")
+    esub = env.add_subparsers(dest="action", required=True)
+    for name in ("plan", "status"):
+        cmd = esub.add_parser(name)
+        cmd.add_argument("--env", dest="environment", required=True)
+    for name in ("apply", "deploy"):
+        cmd = esub.add_parser(name)
+        cmd.add_argument("--env", dest="environment", required=True)
+        cmd.add_argument("--source", default=".")
+        cmd.add_argument("--commit", default=None)
+        if name == "apply":
+            cmd.add_argument("--force", action="store_true")
+    smoke = esub.add_parser("smoke")
+    smoke.add_argument("--env", dest="environment", required=True)
+    smoke.add_argument("--commit", default=None)
+
     args = parser.parse_args(argv)
     host = host if host is not None else detect_host()
     api = api if api is not None else LiveApi()
+    transport = transport if transport is not None else SshTransport()
     messages: list[str] = []
 
     if args.group == "coordinator" and args.action == "install":
@@ -175,6 +199,46 @@ def main(argv: list[str] | None = None, host=None, api=None) -> int:
             payload = {"code": 3}
     elif args.group == "standalone" and args.action == "install":
         payload = install_standalone(host, load_state(args.state), api, messages, force=args.force)
+    elif args.group == "env":
+        try:
+            environment = load_environment(args.environment)
+        except EnvironmentConfigError as exc:
+            messages.append(str(exc))
+            payload = {"code": 2}
+        else:
+            if args.action == "plan":
+                payload = plan_environment(environment, messages)
+            elif args.action == "apply":
+                payload = apply_environment(
+                    environment,
+                    args.source,
+                    messages,
+                    transport=transport,
+                    commit=args.commit,
+                    force=args.force,
+                )
+            elif args.action == "deploy":
+                payload = deploy_environment(
+                    environment,
+                    args.source,
+                    messages,
+                    transport=transport,
+                    commit=args.commit,
+                )
+            elif args.action == "status":
+                payload = status_environment(
+                    environment, messages, transport=transport
+                )
+            elif args.action == "smoke":
+                payload = smoke_environment(
+                    environment,
+                    messages,
+                    transport=transport,
+                    commit=args.commit,
+                )
+            else:
+                payload = {"code": 2}
+                messages.append("unsupported command")
     else:
         payload = {"code": 2}
         messages.append("unsupported command")

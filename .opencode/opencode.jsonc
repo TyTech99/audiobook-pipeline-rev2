@@ -1,8 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "permissions": [
-    { "action": "shell", "resource": "ssh *", "effect": "ask" },
-    { "action": "shell", "resource": "ssh 5060", "effect": "allow" },
-    { "action": "shell", "resource": "ssh 5060 *", "effect": "allow" }
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "python3 -m cli env *", "effect": "allow" },
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
+    { "action": "shell", "resource": "gh issue *", "effect": "allow" }
   ]
 }
