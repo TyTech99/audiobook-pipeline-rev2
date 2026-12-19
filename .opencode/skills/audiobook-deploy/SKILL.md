@@ -70,6 +70,9 @@ Wait for the fix to land through a repository PR.
 
 ## Guardrails
 
+- A deploy that needed improvisation outside these commands is a failed
+  deploy, even if the system ends up running. File it as an issue against the
+  automation instead of treating the running system as success.
 - Dev/test environments only. Get explicit human approval before any production
   deploy.
 - Do not run the full pytest suite during deploy unless the user asks.
