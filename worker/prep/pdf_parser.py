@@ -168,7 +168,12 @@ def parse_pdf(data: bytes, use_ocr: bool = True, ocr_dpi: int = 300, progress_ca
 
             if text:
                 ocr_count += 1
-                ocr_quality = ocr_cleanup.judge_ocr_quality(ocr_result, ocr_settings)
+                try:
+                    ocr_quality = ocr_cleanup.judge_ocr_quality(ocr_result, ocr_settings)
+                except ocr_cleanup.DictionaryUnavailableError as exc:
+                    raise ocr_cleanup.DictionaryUnavailableError(
+                        f"page {page_num + 1}: {exc}"
+                    ) from exc
 
                 # If quality is poor and we have an LLM client, try cleanup
                 if not ocr_quality["passed"] and llm_client and ocr_settings.llm_cleanup_enabled:
