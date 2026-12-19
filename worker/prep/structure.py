@@ -161,9 +161,214 @@ def unnumbered_section_number(line, expected):
     return expected, label
 
 
-def find_headings(units):
+# Standalone Roman numeral line (including non-standard additive forms like XXXX for 40).
+BARE_ROMAN_RE = re.compile(r"^\s*([IVXLC]{1,7})\s*\.?\s*$")
+# Printed TOC entry with dot/dash leaders and an optional page number.
+TOC_ENTRY_RE = re.compile(
+    r"^\s*(?:([IVXLC]{1,7})[.\s]+)?([A-Za-z][^.\n]{3,80}?)\s*(?:[.\u2026_\-]\s*){3,}(\d{1,4}|[ivxlc]{1,6})?\s*$"
+)
+
+
+def parse_toc_entries(toc_pages: list[dict]) -> list[dict]:
+    """Extract chapter/section titles from printed table-of-contents pages (#39).
+
+    Returns a list of ``{"title": str, "page": int | None}`` entries in order,
+    ignoring very short or noise-heavy OCR fragments.
+    """
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for p in toc_pages:
+        lines = (p.get("text") or "").split("\n")
+        for idx, ln in enumerate(lines):
+            m = TOC_ENTRY_RE.match(ln)
+            if not m:
+                continue
+            raw_title = re.sub(r"\s+", " ", m.group(2)).strip(" .,:;~-*'\"")
+            # Check if previous line was a wrapped title continuation (no dots, no digits).
+            if idx > 0 and len(raw_title) < 40:
+                prev = lines[idx - 1].strip()
+                if (
+                    prev
+                    and not BARE_ROMAN_RE.match(prev)
+                    and not TOC_ENTRY_RE.match(prev)
+                    and not re.search(r"\.{3,}|\d", prev)
+                    and 4 <= len(prev) <= 55
+                    and prev[0].isupper()
+                    and prev.lower() not in ("contents", "table of contents", "page", "pages")
+                ):
+                    raw_title = f"{prev} {raw_title}"
+            alpha = re.sub(r"[^A-Za-z]", "", raw_title)
+            if len(alpha) < 6:
+                continue
+            if raw_title.lower() in ("contents", "table of contents"):
+                continue
+            key = alpha.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            page_tok = m.group(3)
+            page_num = int(page_tok) if (page_tok and page_tok.isdigit()) else None
+            title = _title_case(raw_title) if pageparts._mostly_upper(raw_title) else raw_title
+            entries.append({"title": title, "page": page_num})
+    return entries
+
+
+def _is_caps_heading_line(line: str) -> bool:
+    """True for a standalone ALL-CAPS chapter title line (not a Roman numeral or prose)."""
+    s = line.strip()
+    if not s or len(s) > 65:
+        return False
+    if BARE_ROMAN_RE.match(s):
+        return False
+    if has_spaced_letters(s):
+        return False
+    letters = [c for c in s if c.isalpha()]
+    if len(letters) < 4:
+        return False
+    upper_ratio = sum(1 for c in letters if c.isupper()) / len(letters)
+    return upper_ratio >= 0.72
+
+
+def find_roman_headings(units: list[dict]) -> list[dict]:
+    """Detect chapters headed by a bare Roman numeral followed by an ALL-CAPS title.
+
+    Handles books that omit the word 'CHAPTER' (e.g. 'VI\\nTHE DUALITY OF ELECTRIC EFFECT')
+    and chapters that begin mid-page. Requires at least 2 headings across the book so a
+    single stray Roman numeral never triggers false splitting.
+    """
+    found: list[dict] = []
+    for ui, u in enumerate(units):
+        lines = u["text"].split("\n")
+        li = 0
+        while li < len(lines):
+            m = BARE_ROMAN_RE.match(lines[li])
+            if not m:
+                li += 1
+                continue
+            tok = m.group(1)
+            n = chapter_number(tok)
+            if not n or n > 100:
+                li += 1
+                continue
+            k = li + 1
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            if k >= len(lines) or not _is_caps_heading_line(lines[k]):
+                li += 1
+                continue
+            title_lines = []
+            while k < len(lines) and len(title_lines) < 3 and _is_caps_heading_line(lines[k]):
+                title_lines.append(lines[k].strip().lstrip("‘'\""))
+                k += 1
+            title = heading_title(title_lines)
+            if not title or len(re.sub(r"[^A-Za-z]", "", title)) < 4:
+                li = k
+                continue
+            # If OCR dropped an 'I' from a Roman numeral (e.g. XXXIII read as XXXII),
+            # keep both chapters by advancing the number when the title is distinct.
+            if found and n <= found[-1]["number"]:
+                if pageparts.similar(title, found[-1]["title"]) >= 0.8:
+                    li = k
+                    continue
+                n = found[-1]["number"] + 1
+            found.append({
+                "unit": ui,
+                "line": li,
+                "title_end": k,
+                "number": n,
+                "title": title,
+            })
+            li = k
+    return found if len(found) >= 2 else []
+
+
+def _match_toc_title(candidate: str, toc_entries: list[dict], min_ratio: float = 0.78) -> str | None:
+    """Return the best-matching TOC title for a candidate heading line, else None."""
+    cand_norm = re.sub(r"[^a-z0-9 ]+", "", candidate.lower()).strip()
+    if len(cand_norm) < 6:
+        return None
+    best_title = None
+    best_score = min_ratio
+    for entry in toc_entries:
+        toc_norm = re.sub(r"[^a-z0-9 ]+", "", entry["title"].lower()).strip()
+        if not toc_norm:
+            continue
+        score = difflib.SequenceMatcher(None, cand_norm, toc_norm).ratio()
+        # Also allow prefix match when OCR truncated the right edge of a line.
+        if len(cand_norm) >= 12 and toc_norm.startswith(cand_norm[: max(12, len(cand_norm) - 3)]):
+            score = max(score, 0.88)
+        if score >= best_score:
+            best_score = score
+            best_title = entry["title"]
+    return best_title
+
+
+def find_toc_matched_headings(
+    units: list[dict],
+    toc_entries: list[dict],
+    existing_units: set[int],
+    existing_titles: set[str] | None = None,
+) -> list[dict]:
+    """Locate chapter starts in body units by matching printed TOC titles (#39)."""
+    if not toc_entries:
+        return []
+    claimed = {re.sub(r"[^a-z0-9]+", "", t.lower()) for t in (existing_titles or ())}
+    remaining = [
+        e for e in toc_entries
+        if re.sub(r"[^a-z0-9]+", "", e["title"].lower()) not in claimed
+    ]
+    if not remaining:
+        return []
+    hits: list[dict] = []
+    matched_titles: set[str] = set()
+    for ui, u in enumerate(units):
+        if ui in existing_units:
+            continue
+        lines = u["text"].split("\n")
+        for li, ln in enumerate(lines):
+            s = ln.strip()
+            if len(s) < 8 or len(s) > 75:
+                continue
+            # Candidate must look like a standalone heading: either ALL-CAPS or short Title-Case.
+            is_caps = _is_caps_heading_line(s)
+            words = [w for w in re.findall(r"[A-Za-z]+", s) if len(w) > 3]
+            is_title = (
+                bool(words)
+                and not re.search(r"[.!]$", s)
+                and sum(1 for w in words if w[0].isupper()) / len(words) >= 0.75
+            )
+            if not (is_caps or is_title):
+                continue
+            # Also try joining with the next line for wrapped 2-line headings.
+            probe = s
+            end_li = li + 1
+            toc_title = _match_toc_title(probe, remaining)
+            if toc_title is None and li + 1 < len(lines):
+                nxt = lines[li + 1].strip()
+                if nxt and len(nxt) <= 60 and (_is_caps_heading_line(nxt) or nxt[0].isupper()):
+                    toc_title = _match_toc_title(f"{s} {nxt}", remaining)
+                    if toc_title is not None:
+                        end_li = li + 2
+            if toc_title is None or toc_title in matched_titles:
+                continue
+            matched_titles.add(toc_title)
+            hits.append({
+                "unit": ui,
+                "line": li,
+                "title_end": end_li,
+                "number": 0,
+                "title": toc_title,
+                "from_toc": True,
+            })
+            break
+    return hits
+
+
+def find_headings(units, toc_entries: list[dict] | None = None):
     """'CHAPTER ONE' then the title line(s) up to a blank line, within the first 12 lines of a unit.
     Also detects unnumbered sections (Introduction, Part I, Prologue, etc.).
+    When no explicit CHAPTER/Lesson headings exist, falls back to bare Roman-numeral + ALL-CAPS
+    headings and printed TOC title matching (#39).
     A heading whose number does not rise (a table-of-contents entry that came before the real chapter) is replaced by the
     later one. With no heading at all the whole body is one chapter ('synthetic')."""
     found = []
@@ -298,6 +503,37 @@ def find_headings(units):
                 h["replaced_earlier"] = True
             found.append(h)
             break
+
+    has_explicit_numbered = any(not h.get("unnumbered") for h in found)
+    if not has_explicit_numbered:
+        roman_heads = find_roman_headings(units)
+        existing_units = {h["unit"] for h in found} | {h["unit"] for h in roman_heads}
+        # Polish OCR-truncated Roman heading titles using printed TOC entries when available.
+        if toc_entries and roman_heads:
+            for h in roman_heads:
+                matched = _match_toc_title(h["title"], toc_entries, min_ratio=0.72)
+                if matched and len(matched) >= len(h["title"]):
+                    h["title"] = matched
+        existing_titles = {h["title"] for h in found} | {h["title"] for h in roman_heads}
+        toc_heads = find_toc_matched_headings(units, toc_entries or [], existing_units, existing_titles=existing_titles)
+        extra = roman_heads + toc_heads
+        if extra:
+            merged = sorted(found + extra, key=lambda h: (h["unit"], h["line"]))
+            # Deduplicate entries on the same unit with overlapping lines, and assign
+            # clean sequential chapter numbers for numbered/TOC entries.
+            deduped: list[dict] = []
+            seq = 0
+            for h in merged:
+                if deduped and deduped[-1]["unit"] == h["unit"] and abs(deduped[-1]["line"] - h["line"]) <= 2:
+                    continue
+                if not h.get("unnumbered"):
+                    seq += 1
+                    h["number"] = seq
+                elif seq > 0:
+                    h["number"] = seq + 1
+                deduped.append(h)
+            found = deduped
+
     if not found:
         sizes = [len(re.sub(r"\s", "", u["text"])) for u in units]
         filled = sorted(n for n in sizes if n >= 20)
