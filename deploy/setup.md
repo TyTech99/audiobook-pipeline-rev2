@@ -28,7 +28,7 @@ endpoint) — the pipeline never generates them.
 | # | Artifact | Who supplies | Written to | Env var the code reads |
 | --- | --- | --- | --- | --- |
 | 1 | Endpoint URL | Installing human, out of band | `coordinator.env` (coordinator host) | `S3_ENDPOINT` |
-| 2 | Bucket name | Installing human, out of band | `coordinator.env` (coordinator host) | `S3_BUCKET` |
+| 2 | Bucket name | Installing human, out of band | installed `config/coordinator.yaml` `s3.bucket` literal — edit the YAML; no env var | — |
 | 3 | Access key | Installing human, out of band | `coordinator.env` (coordinator host) | `S3_ACCESS_KEY` |
 | 4 | Secret key | Installing human, out of band | `coordinator.env` (coordinator host) | `S3_SECRET_KEY` |
 | 5 | Region | Installing human, out of band | `coordinator.env` (coordinator host) | — (see note) |
@@ -71,34 +71,23 @@ So on the coordinator host, the installer writes `S3_ENDPOINT`,
    at all. The installer must add them by hand to `coordinator.env` and, for
    bucket/region, edit the installed YAML.
 
-**Worker node — `/etc/audiobook/node.env`.** A worker reads only two storage
-values from env, both from the node's environment:
+**Worker nodes — no S3 configuration.** Workers receive their storage
+instruction per job from the coordinator: the queue message carries the
+coordinator-built `output_prefix` (`coordinator/services/jobs.py:366`) and
+every object transfer uses a claim-bound presigned URL minted by the
+coordinator (`worker/common/storage.py:36-39`, `worker/common/storage.py:71`).
+Both workers take the queue message's prefix first
+(`worker/prep/worker.py:802`, `worker/tts/worker.py:478-479`). Nothing
+S3-shaped is written to `/etc/audiobook/node.env`, and any legacy `S3_*`
+lines already there can be deleted.
 
-| Env var | Read at | Code |
-| --- | --- | --- |
-| `S3_ENDPOINT` | `flatten_worker_settings` | `worker/common/settings.py:74` |
-| `S3_BUCKET` | `flatten_worker_settings` | `worker/common/settings.py:75` |
-
-Workers deliberately hold **no** access key or secret key. "Empty when unset;
-scoped credentials arrive at claim time (P2), not from static config"
-(`worker/common/settings.py:71-75`); "Workers never see the service credential
-and never hold long-lived S3 keys (#124 P2 ruling)"
-(`worker/common/storage.py:36-39`). So on each worker node, write `S3_ENDPOINT`
-and `S3_BUCKET` into `/etc/audiobook/node.env` — and **not** the keys.
-
-> Note: `docs/explanation/commissioning.md:28, 161-164` still shows
-> `S3_ACCESS_KEY`/`S3_SECRET_KEY` in the node env for workers. That is stale
-> against the #124 P2 presign ruling the code implements; do not put worker S3
-> keys in `node.env`. Tracked as a contradiction in
-> [`storage.md`](../docs/explanation/storage.md#contradictions-with-177-beyond-the-two-known-defects).
-
-**Region note.** The worker backend takes a `region` argument defaulting to
-`us-east-1` (`worker/common/storage_backend.py:67`), but the worker settings
-mapper does not read a region env var (`worker/common/settings.py:74-75`
-reads only endpoint and bucket). On real AWS the region must match the
-bucket; if your bucket is outside `us-east-1`, the region must be corrected in
-the code path that builds the backend. Flag this to the operator rather than
-assuming it works.
+Dead configuration, slated for removal (#252): `flatten_worker_settings`
+still reads `S3_ENDPOINT`/`S3_BUCKET` from the node env
+(`worker/common/settings.py:75-76`) and the supervisor still passes four
+`S3_*` values into worker containers
+(`supervisor/docker_manager.py:160-163`), but no worker code path consumes
+them — the bucket in use is parsed from the coordinator-issued `s3://`
+prefix (`worker/common/storage.py:19-24`). Do not add to this dead config.
 
 ## The three prefixes
 
@@ -140,16 +129,29 @@ pipeline populates the three prefix trees itself as jobs run.
 4. If the bucket name is not `audiobook-pipeline` or the region is not
    `us-east-1`, edit the installed `config/coordinator.yaml` `s3:` block to
    set them (they are literals, not env vars — see the gap above).
-5. On each worker node, append to `/etc/audiobook/node.env` (mode `0600`):
+5. Restart the coordinator so it picks up the new env. Supervisors and
+   worker nodes are not touched — new jobs carry the new resource to
+   workers automatically.
+6. Verify before running a job — see the validation checklist in
+   [`docs/how-to/s3-provisioning.md`](../docs/how-to/s3-provisioning.md).
 
-   ```
-   S3_ENDPOINT=<endpoint URL>
-   S3_BUCKET=<bucket name>
-   ```
+## Reconfiguring storage later
 
-   No keys on the worker — credentials are minted per-object at claim time.
-6. Restart the coordinator and the supervisors so they pick up the new env.
-7. Verify before running a job — see the validation checklist in
+Storage reconfiguration is an operation between the operator and the
+coordinator only. Worker nodes are never touched.
+
+1. Stop submitting new jobs and let in-flight jobs drain first. Presign
+   and input-scope validation enforce the coordinator's currently
+   configured bucket, so a job issued against the old bucket cannot
+   finish against the new declaration.
+2. Edit `/etc/audiobook/coordinator.env` on the coordinator host. If the
+   bucket or region changes, also edit the installed
+   `config/coordinator.yaml` `s3:` block — those are literals (see the gap
+   above).
+3. Restart the coordinator only. New queue messages and presigned URLs
+   carry the new resource to workers automatically; supervisors keep
+   running untouched.
+4. Rerun the validation checklist in
    [`docs/how-to/s3-provisioning.md`](../docs/how-to/s3-provisioning.md).
 
 ## Shipping note

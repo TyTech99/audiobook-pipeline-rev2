@@ -73,10 +73,9 @@ provider defaults for custom endpoints. Two consequences for the agent:
    working.
 3. **Region**: pick the region closest to the workers (artifacts move
    worker→bucket→worker). Record it. If it is not `us-east-1`, the installed
-   `config/coordinator.yaml:28` literal must be edited, and the worker
-   backend's region argument (`worker/common/storage_backend.py:67`, default
-   `us-east-1`) must be checked — the worker settings mapper reads no region
-   env var (`worker/common/settings.py:74-75`).
+   `config/coordinator.yaml:28` literal must be edited; workers carry no
+   region configuration (`worker/common/settings.py:75-76` reads no
+   region env var).
 4. **Versioning and lifecycle are the operator's choice**, not the pipeline's.
    The pipeline writes and deletes objects
    (`worker/common/storage_backend.py:80-93`) but never reads history; if the
@@ -169,11 +168,15 @@ no bucket creation or deletion.
 
 | Artifact | Coordinator host | Worker node |
 | --- | --- | --- |
-| Endpoint URL | `S3_ENDPOINT` in `/etc/audiobook/coordinator.env` | `S3_ENDPOINT` in `/etc/audiobook/node.env` |
-| Bucket name | `config/coordinator.yaml` `s3.bucket` (literal — edit YAML if not `audiobook-pipeline`) | `S3_BUCKET` in `/etc/audiobook/node.env` |
+| Endpoint URL | `S3_ENDPOINT` in `/etc/audiobook/coordinator.env` | Delivered per job by the coordinator (presigned URLs; queue-message `output_prefix`) |
+| Bucket name | `config/coordinator.yaml` `s3.bucket` (literal — edit YAML if not `audiobook-pipeline`) | Delivered per job by the coordinator (presigned URLs; queue-message `output_prefix`) |
 | Access key | `S3_ACCESS_KEY` in `/etc/audiobook/coordinator.env` | — (workers hold no keys) |
 | Secret key | `S3_SECRET_KEY` in `/etc/audiobook/coordinator.env` | — (workers hold no keys) |
 | Region | `config/coordinator.yaml` `s3.region` (literal — edit YAML if not `us-east-1`) | — (no region env var is read) |
+
+Workers hold no S3 configuration at all: there is nothing to write on a
+worker node, and legacy `S3_*` lines in an existing `node.env` can be
+deleted (#252).
 
 Full detail, including the two hard gaps (bucket/region are YAML literals;
 the install CLI collects only the endpoint), is in
@@ -240,13 +243,10 @@ so these manual checks are the only proof the dependency works:
    config flag only — it is **not** a connectivity proof (the code never
    probes); steps 1–4 above are the proof.
 
-6. **Worker env present.** On each worker node:
-
-   ```bash
-   sudo awk -F= '/^S3_(ENDPOINT|BUCKET)=/ {print $1}' /etc/audiobook/node.env
-   ```
-
-   Both names must appear. Keys must **not** appear on the worker.
+6. **No worker-side S3 configuration.** There is nothing to write or check
+   in `node.env`. Step 4's presign round-trip is the proof that storage
+   instruction reached the worker; any legacy `S3_*` lines in a node env
+   can be deleted (#252).
 
 ## Anti-patterns
 
@@ -278,7 +278,9 @@ so these manual checks are the only proof the dependency works:
    says stays external. Provision the store out of band; the bundled
    `minio`/`minio-init` services are a known defect to be removed, not a
    pattern to copy.
-7. **Static keys on workers.** Putting `S3_ACCESS_KEY`/`S3_SECRET_KEY` in
-   `node.env` contradicts the #124 P2 ruling the code implements
-   (`worker/common/storage.py:36-39`, `worker/common/settings.py:71-75`);
-   workers must run on claim-time presigned URLs only.
+7. **Static S3 configuration on workers.** Any `S3_*` value in `node.env` —
+   endpoint, bucket, or keys — is dead configuration that no worker code
+   path consumes (`worker/common/storage.py:36-39`,
+   `worker/common/settings.py:75-76`); workers run on the coordinator's
+   queue-message `output_prefix` and claim-time presigned URLs only
+   (#124 P2 ruling, #252). Nothing S3-shaped belongs on a worker node.
