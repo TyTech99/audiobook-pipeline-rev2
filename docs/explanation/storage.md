@@ -6,8 +6,9 @@ points here instead of restating this contract.
 
 Every claim below is grounded in the code at commit `f7d45be` (origin/main,
 2026-12-10), with the queue-message prefix paragraph updated by the first
-#124 implementation slice. Where the code diverges from the desired contract,
-the divergence is flagged inline and collected in
+#124 implementation slice and the contradiction ledger refreshed against
+origin/main at `b38fd70` (2026-12-19). Where the code diverges from the
+desired contract, the divergence is flagged inline and collected in
 [Known defects and contradictions](#known-defects-and-contradictions-with-177).
 
 ## The S3 seam: what the product consumes, what it never creates
@@ -212,10 +213,12 @@ What the code does today:
    test-only fake (`worker/common/storage_backend.py:116-121`), and
    `download_bytes` serves `file://` and absolute paths only when a URL
    actually arrives as one (`worker/common/storage.py:78-86`).
-3. The docs today describe local-file mode as the default story: "No S3
-   required. The `s3:` blocks in config files are optional and unused in
-   local-file mode" (`README.md:134`; same sentence at
-   `deploy/README.md:51`). That is the inverse of the contract — see
+3. The root README states the contract correctly since #250: local file
+   storage is valid only when the Coordinator and workers share one
+   host/filesystem, and multi-host environments require externally
+   provisioned S3. `deploy/README.md` carried the same "No S3 required"
+   sentence until this pass removed it. The code-side remainder — the
+   install CLI collecting only `s3_endpoint` — is unchanged and flagged in
    [contradiction 3](#contradictions-with-177-beyond-the-two-known-defects).
 
 So the explicit opt-in rule is **not implemented**: the code runs local by
@@ -325,37 +328,41 @@ the YAML (and the CLI never collects bucket/region/credentials at all:
    [What happens when S3 is unconfigured](#what-happens-when-s3-is-unconfigured-fail-loud-reality)
    above (`coordinator/main.py:25-70`, `coordinator/routers/health.py:21`,
    `worker/prep/worker.py:215-252`).
-3. **"No S3 required" local-mode framing.** #177 makes S3 the primary and
-   local disk an explicit opt-in; `README.md:129-134` and
-   `deploy/README.md:51` document local file storage as the story with "No S3
-   required", and the install CLI collects only `s3_endpoint`
+3. **"No S3 required" local-mode framing — docs side resolved.** #177 makes
+   S3 the primary and local disk an explicit opt-in. `README.md` was
+   corrected in #250 to state single-host local storage or externally
+   provisioned multi-host S3, and this pass removes the matching "No S3
+   required" sentence from `deploy/README.md`. The code-side remainder
+   stands: the install CLI collects only `s3_endpoint`
    (`deploy/examples/coordinator.example.yaml:30-32`,
    `cli/_flows/config.py:44`) — no bucket, credentials, or region anywhere in
    `cli/`.
-4. **Queue messages are always `file://`** — *partially resolved*. #177
-   requirement 4 wants `s3://` output when S3 is configured. The first #124
-   implementation slice routes all five queue-message sites through
+4. **Queue messages are always `file://` — resolved.** #177 requirement 4
+   wants `s3://` output when S3 is configured. The first #124 implementation
+   slice routes all five queue-message sites through
    `storage.output_prefix()`, so a queue message now carries
    `s3://{bucket}/{tree}/{job_id}/` when endpoint and bucket are configured.
-   The worker side still ignores the message's `output_prefix` and derives
-   its own local path from settings (`worker/prep/worker.py`,
-   `worker/tts/worker.py`), so consuming it remains #124 P3 work.
+   The worker side consumes it: both workers take the message's
+   `output_prefix` first through
+   `worker.common.settings.job_output_prefix()`
+   (`worker/prep/worker.py:802`, `worker/tts/worker.py:478-479`), asserted by
+   `worker/common/tests/test_settings.py:27-35`. The #124 P3 consumer work is
+   done; the settings-only fallback remains as the designed local-mode path.
 5. **No download checksum verification.** #177 requirement 5 asks for
    checksum verification on artifact fetch. No checksum/ETag verification
    exists in the storage or artifact paths at this commit (grep for
    checksum/etag/sha256/md5 across `coordinator/services/storage.py`,
    `coordinator/routers/jobs.py`, `worker/common/storage.py`,
    `worker/common/storage_backend.py` returns nothing).
-6. **Docs tell workers to hold static S3 keys.**
-   `docs/explanation/commissioning.md:28` puts "S3 access key and secret" in
-   "each node env" for "Workers for upload and download", and the node.env
-   sample at `docs/explanation/commissioning.md:152-165` includes
-   `S3_ACCESS_KEY`/`S3_SECRET_KEY`. This contradicts the #124 P2 ruling the
-   code implements: workers never hold long-lived S3 keys
-   (`worker/common/storage.py:36-39`,
-   `worker/common/settings.py:71-75`). The CLI's `render_node_env` writes no
-   S3 variables at all (`cli/_flows/config.py:155-180`), so the doc sample is
-   also unreachable through the installer.
+6. **Docs tell workers to hold static S3 keys — docs side resolved.** #253
+   rewrote the commissioning credentials table to "Coordinator env only",
+   dropped the S3 lines from the node.env sample, and replaced
+   `deploy/setup.md`'s worker-node section with "Worker nodes — no S3
+   configuration". What remains is code, not docs:
+   `flatten_worker_settings` still reads `S3_ENDPOINT`/`S3_BUCKET` and the
+   supervisor still injects four `S3_*` values that no worker code path
+   consumes — tracked for deletion in #252. The CLI's `render_node_env`
+   writes no S3 variables at all (`cli/_flows/config.py:155-180`).
 7. **Storage layout doc shows extra prefix trees.**
    `docs/explanation/overview.md:204-236` depicts `inputs/{job_id}/` and
    `logs/{job_id}/` trees alongside `packages/` and `audio/`; the presign
