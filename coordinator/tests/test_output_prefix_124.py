@@ -146,19 +146,22 @@ def test_submit_prep_local_prefix_resolves_to_a_readable_artifact(app, monkeypat
     # The advertised prefix is a real directory: write the bundle there,
     # complete the job with it, and read the artifact back through the API.
     package_dir = pathlib.Path(expected[len("file://"):])
-    package_dir.mkdir(parents=True)
-    (package_dir / "book.epub").write_bytes(b"epub-bytes")
+    from test_admission import write_package
+
+    write_package(package_dir)
+    epub_bytes = (package_dir / "book.epub").read_bytes()
 
     completed = app.post(f"/api/v1/jobs/{job_id}/complete", headers=OP, json={"package_url": expected})
     assert completed.status_code == 200, completed.text
 
     listed = app.get(f"/api/v1/jobs/{job_id}/artifacts", headers=OP)
     assert listed.status_code == 200, listed.text
-    assert [item["filename"] for item in listed.json()["artifacts"]] == ["book.epub"]
+    names = [item["filename"] for item in listed.json()["artifacts"]]
+    assert "book.epub" in names
 
     fetched = app.get(f"/api/v1/jobs/{job_id}/artifacts/book.epub", headers=OP)
     assert fetched.status_code == 200, fetched.text
-    assert fetched.content == b"epub-bytes"
+    assert fetched.content == epub_bytes
 
 
 def test_submit_uses_s3_prefix_when_storage_is_configured(app):

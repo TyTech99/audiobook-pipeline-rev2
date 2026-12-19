@@ -635,6 +635,12 @@ def complete_job(
         package_url = body.get("package_url")
         if claim is not None and not _artifact_within_job_prefix(package_url, "packages", job_id):
             raise ApiError(400, "artifact_path_outside_prefix", "package_url is outside the job's package prefix")
+        # A report is not a pass. The package has to satisfy the contract
+        # before the job can leave in-progress. #218 shipped because this
+        # assignment trusted the worker.
+        from coordinator.services.admission import validate_reported_package
+
+        validate_reported_package(package_url, settings, str(job_id))
         conn.execute(
             "UPDATE jobs SET status = %s, package_url = %s, prep = %s, updated_at = %s WHERE job_id = %s",
             (new_status, package_url, Json(phase_data), now, job_id),
