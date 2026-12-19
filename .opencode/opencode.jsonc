@@ -6,5 +6,15 @@
     { "action": "shell", "resource": "git status *", "effect": "allow" },
     { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
     { "action": "shell", "resource": "gh issue *", "effect": "allow" }
+  ],
+  "policies": [
+    { "action": "tool.use", "resource": "read:*/.hermes/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:.hermes/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*/.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*/.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*/.env.example", "effect": "allow" },
+    { "action": "tool.use", "resource": "read:.env.example", "effect": "allow" }
   ]
 }
