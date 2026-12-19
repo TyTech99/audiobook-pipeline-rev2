@@ -15,6 +15,16 @@ OP = {"Authorization": "Bearer operator-secret"}
 HOURS = {"enabled": False, "start": "00:00", "end": "23:59", "timezone": "UTC"}
 
 
+def _valid_package_url(tmp_path, job_id, monkeypatch):
+    """A contract-valid package under this job's local prefix."""
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path))
+    from test_admission import write_package
+
+    pkg = tmp_path / "packages" / str(job_id)
+    write_package(pkg)
+    return f"file://{pkg}/"
+
+
 def _invite(client, node_id, queues=("prep", "convert"), gpu=None):
     response = client.post(
         "/api/v1/nodes",
@@ -322,13 +332,14 @@ def test_complete_by_other_node_rejected(app, sql):
     assert response.status_code == 403, response.text
 
 
-def test_complete_with_valid_token_succeeds(app, sql):
+def test_complete_with_valid_token_succeeds(app, sql, tmp_path, monkeypatch):
     s = _setup_claimed_prep(app)
+    package_url = _valid_package_url(tmp_path, s["job_id"], monkeypatch)
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=_node_headers(s["key"]),
         json={
-            "package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/",
+            "package_url": package_url,
             "claim_token": s["token"],
         },
     )
@@ -361,12 +372,13 @@ def test_fail_with_valid_token_requeues(app, sql):
     assert response.json()["retry_count"] == 1
 
 
-def test_operator_complete_override_preserved(app, sql):
+def test_operator_complete_override_preserved(app, sql, tmp_path, monkeypatch):
     s = _setup_claimed_prep(app)
+    package_url = _valid_package_url(tmp_path, s["job_id"], monkeypatch)
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=OP,
-        json={"package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/"},
+        json={"package_url": package_url},
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "prep_complete"
@@ -474,7 +486,7 @@ def test_heartbeat_does_not_revive_expired_lease(app, sql):
     assert rows[0]["still_expired"] is True
 
 
-def test_worker_leaves_mid_job_lease_expires_reaper_requeues_new_claimant_accepted(app, sql):
+def test_worker_leaves_mid_job_lease_expires_reaper_requeues_new_claimant_accepted(app, sql, tmp_path, monkeypatch):
     """Acceptance criterion 4: worker leaves mid-job, lease expires, reaper requeues,
     new claimant accepted, old claimant rejected."""
     s = _setup_claimed_prep(app)
@@ -507,16 +519,17 @@ def test_worker_leaves_mid_job_lease_expires_reaper_requeues_new_claimant_accept
     assert claim2.status_code == 200, claim2.text
     token2 = claim2.json()["claim_token"]
     # New worker completes successfully
+    package_url = _valid_package_url(tmp_path, s["job_id"], monkeypatch)
     new_complete = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=_node_headers(key2),
-        json={"package_url": f"file:///var/lib/audiobook/packages/{s['job_id']}/", "claim_token": token2},
+        json={"package_url": package_url, "claim_token": token2},
     )
     assert new_complete.status_code == 200, new_complete.text
     assert new_complete.json()["status"] == "prep_complete"
 
 
-def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql):
+def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql, tmp_path, monkeypatch):
     """Worker lifecycle: joins at any time, claims a fresh job, works it."""
     job_id = _submit_job(app, "prep")
     # Worker registers and claims immediately
@@ -534,10 +547,11 @@ def test_worker_joins_at_arbitrary_time_claims_cleanly(app, sql):
         json={"worker_id": worker["worker_id"], "stage": "prep", "claim_token": token},
     )
     assert started.status_code == 200, started.text
+    package_url = _valid_package_url(tmp_path, job_id, monkeypatch)
     completed = app.post(
         f"/api/v1/jobs/{job_id}/complete",
         headers=_node_headers(key),
-        json={"package_url": f"file:///var/lib/audiobook/packages/{job_id}/", "claim_token": token},
+        json={"package_url": package_url, "claim_token": token},
     )
     assert completed.status_code == 200, completed.text
     assert completed.json()["status"] == "prep_complete"
@@ -597,14 +611,15 @@ def test_complete_traversal_path_rejected(app, sql):
     assert response.json()["error"]["code"] == "artifact_path_outside_prefix"
 
 
-def test_complete_bare_path_in_prefix_succeeds(app, sql):
+def test_complete_bare_path_in_prefix_succeeds(app, sql, tmp_path, monkeypatch):
     """Workers report bare absolute paths (no file://); those must be accepted."""
     s = _setup_claimed_prep(app)
+    package_url = _valid_package_url(tmp_path, s["job_id"], monkeypatch)
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=_node_headers(s["key"]),
         json={
-            "package_url": f"/var/lib/audiobook/packages/{s['job_id']}/",
+            "package_url": package_url[len("file://"):],
             "claim_token": s["token"],
         },
     )
@@ -640,13 +655,31 @@ def test_complete_convert_output_in_prefix_succeeds(app, sql, tmp_path):
     assert response.json()["status"] == "complete"
 
 
-def test_operator_complete_arbitrary_path_allowed(app, sql):
+def test_operator_complete_arbitrary_path_allowed(app, sql, tmp_path):
     """Issue item 8: the operator recovery override is not path-constrained."""
     s = _setup_claimed_prep(app)
+    from test_admission import write_package
+
+    pkg = write_package(tmp_path / "other-job")
     response = app.post(
         f"/api/v1/jobs/{s['job_id']}/complete",
         headers=OP,
-        json={"package_url": "/var/lib/audiobook/packages/some-other-job/"},
+        json={"package_url": f"file://{pkg}/"},
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "prep_complete"
+
+
+def test_prep_complete_rejects_a_package_that_fails_the_contract(app, sql, tmp_path):
+    s = _setup_claimed_prep(app)
+    pkg = tmp_path / "garbage"
+    pkg.mkdir()
+    (pkg / "book.epub").write_bytes(b"epub-bytes")
+    response = app.post(
+        f"/api/v1/jobs/{s['job_id']}/complete",
+        headers=OP,
+        json={"package_url": f"file://{pkg}/"},
+    )
+    assert response.status_code == 422, response.text
+    rows = sql("SELECT status FROM jobs WHERE job_id = %s", (s["job_id"],))
+    assert rows[0]["status"] != "prep_complete"

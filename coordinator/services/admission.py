@@ -95,6 +95,42 @@ def admit_package(conn: Connection, prep_job_id: str, settings=None) -> str:
     return package_url
 
 
+def validate_reported_package(package_url: str | None, settings=None, job_id: str = "reported") -> None:
+    """Reject a prep completion whose package fails the contract.
+
+    Runs before the job is marked prep_complete. A worker report is not
+    evidence. The same validator convert admission uses must pass on the
+    package the report points at, or the status does not change.
+    """
+    if not package_url:
+        raise ApiError(422, "package_incomplete", "prep completion has no package_url")
+    if package_url.startswith("s3://"):
+        if settings is None or not storage_service.s3_configured(settings):
+            raise ApiError(
+                422,
+                "package_incomplete",
+                f"package_url {package_url} requires object storage, which is not configured",
+            )
+        if settings is not None and not package_url.startswith(f"s3://{settings.s3_bucket}/packages/"):
+            raise ApiError(
+                422,
+                "package_incomplete",
+                f"package_url {package_url} is not under the configured bucket's packages/ tree",
+            )
+        with tempfile.TemporaryDirectory(prefix="prep-complete-") as scratch:
+            pkg_dir = storage_service.download_prefix(settings, package_url, scratch)
+            _validate(pkg_dir, job_id)
+        return
+    pkg_dir = _artifact_dir({"package_url": package_url, "output_url": None})
+    if pkg_dir is None:
+        raise ApiError(
+            422,
+            "package_incomplete",
+            f"package_url {package_url} is not an accessible local path",
+        )
+    _validate(pkg_dir, job_id)
+
+
 def _validate(pkg_dir: str, prep_job_id: str) -> None:
     """Run the package contract over a materialised package directory."""
     violations = validate_package_dir(pkg_dir)
