@@ -48,7 +48,7 @@ The endpoint must speak OpenAI-compatible chat completions. At install, an optio
 
 ### Storage
 
-Local file storage under `STORAGE_ROOT`, default `/var/lib/audiobook`. Prep packages go to `packages/{job_id}/`, audio output goes to `audio/{job_id}/`. No S3 required.
+Local file storage under `STORAGE_ROOT`, default `/var/lib/audiobook`. Prep packages go to `packages/{job_id}/`, audio output goes to `audio/{job_id}/`. Valid only when the Coordinator and workers share one host/filesystem; multi-host environments must use externally provisioned S3.
 
 ### Secrets
 
