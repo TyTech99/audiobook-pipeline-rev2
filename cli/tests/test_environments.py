@@ -34,7 +34,7 @@ def _result(code=0, stdout="", stderr=""):
 def _write_manifest(root: Path, alias: str, data: dict) -> Path:
     import yaml
 
-    path = root / "docs" / "operations" / "environments" / f"{alias}.yaml"
+    path = root / "deploy" / "environments" / f"{alias}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     return path
@@ -126,7 +126,7 @@ class FakeCluster:
 
 
 def test_manifest_example_and_validation_rules(tmp_path):
-    example = load_environment_file(ROOT / "docs/operations/environments/example.yaml")
+    example = load_environment_file(ROOT / "deploy/environments/example.yaml")
     assert example.alias == "dev"
     assert example.storage.backend == "s3"
     assert [b.role for b in example.ordered_bindings()] == ["coordinator", "node"]

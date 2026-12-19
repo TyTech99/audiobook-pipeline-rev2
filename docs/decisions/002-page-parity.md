@@ -35,7 +35,7 @@ Every prep job produces a **page ledger** — a structured accounting of what ha
 
 ### Format
 
-See [page-ledger.md](../data-models/page-ledger.md) for the full schema.
+See [page-ledger.md](../reference/page-ledger.md) for the full schema.
 
 ## Alternatives Considered
 

@@ -1,13 +1,13 @@
-"""Regenerate docs/api/openapi.json from the live FastAPI app (#126, D6).
+"""Regenerate docs/reference/openapi.json from the live FastAPI app (#126, D6).
 
 Run from the repo root with the dev venv:
 
-    .venv/bin/python docs/api/generate_openapi.py
+    .venv/bin/python docs/reference/generate_openapi.py
 
 The OpenAPI document is settings-independent (the app factory injects no
 metadata into FastAPI()), so placeholder settings are fine — nothing connects
 at app-build time. The coordinator test suite asserts that
-docs/api/openapi.json matches the live app
+docs/reference/openapi.json matches the live app
 (coordinator/tests/test_api_reference.py); re-run this script after any route
 or model change and commit the artifact.
 """

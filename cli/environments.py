@@ -1,6 +1,6 @@
 """Environment manifests: topology, role bindings, and config validation.
 
-A manifest under ``docs/operations/environments/<alias>.yaml`` is the source of
+A manifest under ``deploy/environments/<alias>.yaml`` is the source of
 truth for how logical roles map onto tailnet machines. It holds role bindings
 and configuration paths only; secrets stay in host-owned state and env files.
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-ENVIRONMENT_DIR = Path("docs/operations/environments")
+ENVIRONMENT_DIR = Path("deploy/environments")
 
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MACHINE_RE = re.compile(r"^[^\s]+$")

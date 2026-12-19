@@ -70,7 +70,7 @@ offline can also go to draining.
 
 ## API used by these steps
 
-Operator calls use an operator key. Node calls use the node key. The shapes live in [Coordinator API](../api/coordinator-api.md).
+Operator calls use an operator key. Node calls use the node key. The shapes live in [Coordinator API](../reference/coordinator-api.md).
 
 | Call | Key | When |
 | --- | --- | --- |

@@ -1,8 +1,8 @@
 """System annotation layer: builds the LLM annotation prompt for the
 subject engine from its declared capabilities (#112).
 
-Documented requirements (docs/data-models/voice-recipe.md:292-302,
-docs/tasks/recipe-schema.md:21-43, docs/data-models/narrator-script.md):
+Documented requirements (docs/reference/voice-recipe.md:292-302,
+docs/tasks/recipe-schema.md:21-43, docs/reference/narrator-script.md):
 
 - The annotation prompt is ASSEMBLED from: engine capabilities +
   markup examples + style prompt + previous chunk state + chunk text.

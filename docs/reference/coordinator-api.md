@@ -10,7 +10,7 @@ http://coordinator:8000/api/v1
 
 A machine-readable OpenAPI reference generated from the live app is checked
 in at [`openapi.json`](openapi.json). Regenerate it with
-`docs/api/generate_openapi.py` after route or model changes; the test suite
+`docs/reference/generate_openapi.py` after route or model changes; the test suite
 (`coordinator/tests/test_api_reference.py`) fails if it drifts from the
 implementation.
 
@@ -339,7 +339,7 @@ Requires the node key for that worker. This drops one container. It does not dec
 
 ## Nodes
 
-Node lifecycle, including install and removal order, is in [Commissioning](../architecture/commissioning.md).
+Node lifecycle, including install and removal order, is in [Commissioning](../explanation/commissioning.md).
 
 ### Invite a node
 

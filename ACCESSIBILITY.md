@@ -3,8 +3,8 @@
 ## Current state
 
 1. The pipeline is operated through its CLI and coordinator API
-   (`docs/api/coordinator-api.md`); use cases are described in
-   `docs/use-cases.md`.
+   (`docs/reference/coordinator-api.md`); use cases are described in
+   `docs/explanation/use-cases.md`.
 2. There is no shipped user-facing web interface in v0.1. A web UX is being
    specified; when it lands, this document is the place its accessibility
    posture is recorded.

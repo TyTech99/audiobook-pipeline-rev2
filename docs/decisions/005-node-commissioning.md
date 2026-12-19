@@ -78,4 +78,4 @@ Rejected for v1. Expiry forces a refresh path before the supervisor even exists.
 
 ## Implementation Notes
 
-The install, accept, and remove steps are in [Commissioning](../architecture/commissioning.md).
+The install, accept, and remove steps are in [Commissioning](../explanation/commissioning.md).

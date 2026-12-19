@@ -3,7 +3,7 @@
 How an operator hands an agent "go get me S3 storage at AWS" (or MinIO, R2,
 B2) and gets back a correct, least-privilege result. This is the
 provisioning runbook #177 asks for; the architecture contract it feeds is
-[`docs/architecture/storage.md`](storage.md), and the installer-facing setup
+[`docs/explanation/storage.md`](../explanation/storage.md), and the installer-facing setup
 steps are [`deploy/setup.md`](../../deploy/setup.md).
 
 Grounded in code at commit `f7d45be`. The runbook's job is to produce exactly
@@ -62,10 +62,10 @@ provider defaults for custom endpoints. Two consequences for the agent:
 
 1. **One bucket per installation**, named for the fleet, not the job. The
    pipeline's own docs assume `audiobook-pipeline`
-   (`docs/architecture/commissioning.md:106`); that literal is hardcoded in
+   (`docs/explanation/commissioning.md:106`); that literal is hardcoded in
    `config/coordinator.yaml:25` and can only be changed by editing the
    installed YAML (known defect (b) in
-   [`storage.md`](storage.md#defect-b-hardcoded-bucket-and-region-in-configcoordinatoryaml)).
+   [`storage.md`](../explanation/storage.md#defect-b-hardcoded-bucket-and-region-in-configcoordinatoryaml)).
    If you keep the default name, no YAML edit is needed.
 2. **Bucket names are DNS-compatible**: lowercase letters, numbers, dots,
    hyphens; 3–63 characters; no underscores; must not look like an IP
@@ -184,7 +184,7 @@ the install CLI collects only the endpoint), is in
 Run these after provisioning and before the first job. The pipeline itself
 does **not** probe S3 at startup or at claim time today (#177 requirement 9
 is not implemented — see
-[`storage.md`](storage.md#what-happens-when-s3-is-unconfigured-fail-loud-reality)),
+[`storage.md`](../explanation/storage.md#what-happens-when-s3-is-unconfigured-fail-loud-reality)),
 so these manual checks are the only proof the dependency works:
 
 1. **Endpoint reachable from both hosts.** From the coordinator host and
@@ -233,7 +233,7 @@ so these manual checks are the only proof the dependency works:
    containment all work together. A `503 storage_disabled` means an env
    value is missing or empty
    (`coordinator/services/storage.py:64-67`) — check the env names against
-   defect (a) in [`storage.md`](storage.md#defect-a-env-name-mismatch-between-compose-and-config).
+   defect (a) in [`storage.md`](../explanation/storage.md#defect-a-env-name-mismatch-between-compose-and-config).
 
 5. **`/health` sanity.** `GET /health` reports `"s3": "configured"` when
    `S3_ENDPOINT` is set (`coordinator/routers/health.py:21`). Treat this as a

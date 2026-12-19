@@ -55,6 +55,6 @@ coordinator/
 
 ## See also
 
-- [Coordinator API](../docs/api/coordinator-api.md)
-- [Job Schema](../docs/data-models/job-schema.md)
-- [Commissioning](../docs/architecture/commissioning.md)
+- [Coordinator API](../docs/reference/coordinator-api.md)
+- [Job Schema](../docs/reference/job-schema.md)
+- [Commissioning](../docs/explanation/commissioning.md)

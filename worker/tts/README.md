@@ -61,6 +61,6 @@ worker/tts/
 
 ## See also
 
-- [Voice Recipe](../../docs/data-models/voice-recipe.md)
-- [Audiobook Package](../../docs/data-models/audiobook-package.md)
+- [Voice Recipe](../../docs/reference/voice-recipe.md)
+- [Audiobook Package](../../docs/reference/audiobook-package.md)
 - [Michael CosyVoice Recipe](../../recipe/michael-cosyvoice/README.md)

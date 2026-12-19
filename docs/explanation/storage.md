@@ -318,8 +318,8 @@ the YAML (and the CLI never collects bucket/region/credentials at all:
    `audiobook-pipeline` (`deploy/docker-compose.dev.yml:59-60`) — a silent
    default that means "local MinIO", the exact pattern #177 requirement 1
    forbids. Docs reinforce it: "MinIO is fine for the dev stand"
-   (`docs/architecture/commissioning.md:106`), "one real prep job using a
-   local MinIO bucket" (`docs/architecture/commissioning.md:218`).
+   (`docs/explanation/commissioning.md:106`), "one real prep job using a
+   local MinIO bucket" (`docs/explanation/commissioning.md:218`).
 2. **No startup probe, no real `/health` probe, no worker claim probe.**
    #177 requirement 9 wants all three; the code has none — see
    [What happens when S3 is unconfigured](#what-happens-when-s3-is-unconfigured-fail-loud-reality)
@@ -347,9 +347,9 @@ the YAML (and the CLI never collects bucket/region/credentials at all:
    `coordinator/routers/jobs.py`, `worker/common/storage.py`,
    `worker/common/storage_backend.py` returns nothing).
 6. **Docs tell workers to hold static S3 keys.**
-   `docs/architecture/commissioning.md:28` puts "S3 access key and secret" in
+   `docs/explanation/commissioning.md:28` puts "S3 access key and secret" in
    "each node env" for "Workers for upload and download", and the node.env
-   sample at `docs/architecture/commissioning.md:152-165` includes
+   sample at `docs/explanation/commissioning.md:152-165` includes
    `S3_ACCESS_KEY`/`S3_SECRET_KEY`. This contradicts the #124 P2 ruling the
    code implements: workers never hold long-lived S3 keys
    (`worker/common/storage.py:36-39`,
@@ -357,7 +357,7 @@ the YAML (and the CLI never collects bucket/region/credentials at all:
    S3 variables at all (`cli/_flows/config.py:155-180`), so the doc sample is
    also unreachable through the installer.
 7. **Storage layout doc shows extra prefix trees.**
-   `docs/architecture/overview.md:204-236` depicts `inputs/{job_id}/` and
+   `docs/explanation/overview.md:204-236` depicts `inputs/{job_id}/` and
    `logs/{job_id}/` trees alongside `packages/` and `audio/`; the presign
    containment rule only allows `submissions/`, `packages/`, `audio/`
    (`coordinator/services/storage.py:29-32`) — an `inputs/` or `logs/` key

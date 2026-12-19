@@ -275,29 +275,21 @@ PYTHONPATH=. python3 -m pytest
 
 The e2e test (`tests/test_e2e.py`) requires a reachable Postgres (`DATABASE_URL`) and Redis. It boots the coordinator, submits a prep job, runs the prep worker, and asserts `prep_complete` with a valid page ledger.
 
-## Repository layout
+## Working in this repo
 
-```
-├── README.md                 ← You are here
-├── coordinator/              ← FastAPI service (jobs, workers, nodes)
-├── supervisor/               ← Per-node daemon (JIT container management)
-├── worker/
-│   ├── prep/                 ← Prep worker (PDF/EPUB → book package)
-│   ├── tts/                  ← TTS worker (book package → audio)
-│   └── common/               ← Shared storage, LLM client, settings
-├── recipe/
-│   └── michael-cosyvoice/    ← CosyVoice 3 michael voice recipe
-├── cli/                      ← audiobookctl (install, apply, update, uninstall)
-├── config/                   ← YAML config templates
-├── deploy/                   ← Dockerfiles, build script, compose, examples
-├── docs/
-│   ├── api/coordinator-api.md
-│   ├── architecture/         ← overview.md, commissioning.md
-│   ├── data-models/          ← job-schema.md, book-package.md, etc.
-│   └── decisions/            ← ADRs
-├── schemas/                  ← JSON schemas
-└── tests/                    ← e2e tests
-```
+Start from the area your task touches. Read only that area's docs, verify
+against its tests, and run the smoke check — the smallest real run of the
+affected installation — before calling the change done. Docs are organised
+by kind under `docs/`: `reference/` (austere fact), `explanation/` (why and
+intended design), `decisions/` (ADRs), and `how-to/` (tasks). Status of
+each doc (as-built, intended, research) is verified in the docs alignment
+pass; until then, code and tests win on conflict.
+
+| Area | Code | Read first | Verify with |
+| --- | --- | --- | --- |
+| **Coordinator** — receives all incoming work and delegates it to available workers | [`coordinator/`](coordinator/README.md), `schemas/` | [`docs/reference/coordinator-api.md`](docs/reference/coordinator-api.md) against generated [`docs/reference/openapi.json`](docs/reference/openapi.json); [`docs/reference/job-schema.md`](docs/reference/job-schema.md). *Only if your task touches artifact storage or accepting worker returns:* [`docs/explanation/storage.md`](docs/explanation/storage.md), [`docs/how-to/s3-provisioning.md`](docs/how-to/s3-provisioning.md) — S3 is provisioned outside this system and its credentials are brought into Coordinator setup | `coordinator/tests/` · **Smoke:** service starts, one small prep job submitted and polled to `prep_complete` (`tests/test_e2e.py`) |
+| **Worker** — a separate installation on a node; prep returns an EPUB package, convert returns audiobooks with telemetry | [`worker/`](worker/README.md) (`prep/`, `tts/`, `common/`), [`recipe/`](recipe/README.md) | Prep: [`docs/reference/book-package.md`](docs/reference/book-package.md), [`page-ledger.md`](docs/reference/page-ledger.md). Convert: [`narrator-script.md`](docs/reference/narrator-script.md), [`voice-recipe.md`](docs/reference/voice-recipe.md), [`audiobook-package.md`](docs/reference/audiobook-package.md). *Only if your task touches node lifecycle or how workers get started:* [`supervisor/`](supervisor/README.md), [`docs/explanation/commissioning.md`](docs/explanation/commissioning.md), ADR-005 | `worker/prep/tests/`, `worker/tts/tests/`, `worker/common/tests/`, `recipe/*/tests/` · **Smoke:** smallest fixture book in, valid package or playable audio out |
+| **Deploy** — install, update, and redeploy either installation through repo-owned automation | [`cli/`](cli/README.md), [`deploy/`](deploy/README.md), `config/` | [`deploy/README.md`](deploy/README.md) *(how-to)*; [`deploy/environments/`](deploy/environments/README.md) manifest *(source of truth)* plus its snapshot card | `cli/tests/` · **Smoke:** `env plan`, `env deploy` to dev/test, then `env smoke` |
 
 ## Key concepts
 
@@ -339,11 +331,11 @@ External dependencies for production use:
 - GPU with NVIDIA driver and Container Toolkit for convert jobs
 - Model download for the CosyVoice 3 michael recipe on first run (~5.4 GB, cached under `<storage_root>/models`)
 
-## See also
+## Documentation map
 
-- [deploy/README.md](deploy/README.md): multi-host install
-- [docs/api/coordinator-api.md](docs/api/coordinator-api.md): full API reference
-- [docs/data-models/job-schema.md](docs/data-models/job-schema.md): job payload and state machine
-- [docs/architecture/overview.md](docs/architecture/overview.md): system design
-- [docs/architecture/commissioning.md](docs/architecture/commissioning.md): node lifecycle
+- [docs/reference/](docs/reference/README.md): API and data contracts
+- [docs/explanation/](docs/explanation/README.md): architecture and principles
+- [docs/decisions/](docs/decisions/README.md): ADR-001…005
+- [docs/how-to/](docs/how-to/README.md): task guides (see also [`deploy/`](deploy/README.md))
+- [deploy/environments/](deploy/environments/README.md): environment manifests and cards
 - [ACCESSIBILITY.md](ACCESSIBILITY.md): accessibility posture and WCAG 2.1 AA target for a future web UX

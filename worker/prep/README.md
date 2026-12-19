@@ -72,6 +72,6 @@ worker/prep/
 
 ## See also
 
-- [Book Package](../../docs/data-models/book-package.md)
-- [Page Ledger](../../docs/data-models/page-ledger.md)
-- [Narrator Script](../../docs/data-models/narrator-script.md)
+- [Book Package](../../docs/reference/book-package.md)
+- [Page Ledger](../../docs/reference/page-ledger.md)
+- [Narrator Script](../../docs/reference/narrator-script.md)

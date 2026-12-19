@@ -5,7 +5,7 @@ admission-gate tests (HTTP surface, queue behaviour) live in
 coordinator/tests/test_admission.py.
 
 Contract sources:
-- docs/data-models/book-package.md (manifest shape, Validation section)
+- docs/reference/book-package.md (manifest shape, Validation section)
 - issue #126 body (deliverables 1-4, acceptance criteria)
 - issue #75 (pronunciation inventory input schema v0.1: entries[].segment_ids)
 """
@@ -192,7 +192,7 @@ def make_package_files(fmt="pdf", script=None, ledger=None, pronunciations=None)
 
 
 def make_manifest(files, **overrides):
-    """A manifest matching docs/data-models/book-package.md + issue #126 D1."""
+    """A manifest matching docs/reference/book-package.md + issue #126 D1."""
     manifest = {
         "package_id": "pkg-1",
         "job_id": "job-1",
