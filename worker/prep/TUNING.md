@@ -89,4 +89,4 @@ After editing, restart the prep worker container for changes to take effect.
 - `worker/prep/pageparts.py` — header/footer detection helpers
 - `worker/prep/normalization_settings.py` — settings dataclass
 - `config/worker-prep.yaml` — host-level config
-- `docs/api/coordinator-api.md` — REST API reference
+- `docs/reference/coordinator-api.md` — REST API reference

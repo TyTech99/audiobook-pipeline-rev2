@@ -1,6 +1,6 @@
 """Every recipe's mastering-chain.yaml must declare loudness inside the ACX window.
 
-The ACX window is -23.0 to -18.0 LUFS inclusive (docs/data-models/voice-recipe.md).
+The ACX window is -23.0 to -18.0 LUFS inclusive (docs/reference/voice-recipe.md).
 A declared loudnorm I above -18 (e.g. -16) is outside the window and would fail
 the ACX gate. This test scans every recipe/*/mastering-chain.yaml in the repo —
 it is not tied to any one recipe's behaviour.

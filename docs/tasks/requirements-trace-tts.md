@@ -7,8 +7,8 @@ line, gaps named, unruled divergences flagged for decision. Verify gaps in
 the OUTPUT (atoms, audio, reports), not in code greps: ffmpeg satisfies
 some requirements natively and a code search reports absence falsely.
 
-Docs source: `docs/data-models/voice-recipe.md` (field tables),
-`docs/tasks/recipe-schema.md`, `docs/data-models/narrator-script.md`.
+Docs source: `docs/reference/voice-recipe.md` (field tables),
+`docs/tasks/recipe-schema.md`, `docs/reference/narrator-script.md`.
 
 | Requirement (docs) | Implementing line / verifier | State |
 |---|---|---|

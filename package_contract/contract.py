@@ -1,6 +1,6 @@
 """Book-package contract — the single source of truth for issue #126 (POR hc-0/hc-1).
 
-Spec: docs/data-models/book-package.md and the issue #126 body. Pure stdlib so
+Spec: docs/reference/book-package.md and the issue #126 body. Pure stdlib so
 the coordinator image (copies only coordinator/), the worker images (copy only
 worker/), and the CLI can all import the same validation logic — one behavior,
 one place.
@@ -13,7 +13,7 @@ Public API (re-exported from package_contract/__init__.py):
   admission gate: structural, integrity, version, profile, and semantic checks.
 - ``cross_reference_errors(script, ledger)`` — narrator-script segment and
   chapter references must resolve to the page ledger, and every kept page/item
-  must be referenced (docs/data-models/book-package.md, Validation).
+  must be referenced (docs/reference/book-package.md, Validation).
 - ``pronunciation_errors(script, pronunciations)`` — pronunciation-inventory
   occurrences (issue #75 schema v0.1, ``entries[].segment_ids``) must resolve
   to narrator-script segment ids. The inventory producer stays with #75; this
@@ -61,7 +61,7 @@ QUALITY_PROFILES: dict[str, dict] = {
     },
 }
 
-# Filename -> logical artifact name (docs/data-models/book-package.md).
+# Filename -> logical artifact name (docs/reference/book-package.md).
 # Conditional/optional artifacts are listed here too; only the profile's
 # "required" tuple decides what admission enforces. An images/ directory
 # artifact is out of scope for this module (top-level files only).

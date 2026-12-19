@@ -13,16 +13,16 @@ OpenCode loads this file automatically. Other tools should read it too.
   when Ty approved that close path.
 - Only Ty edits `.github/`, `.hermes/`, `deploy/`, and `CODEOWNERS`. Agents may
   propose changes there, not apply them.
-- Follow `docs/PRINCIPLES.md`. Read `README.md` and the relevant architecture
+- Follow `docs/explanation/PRINCIPLES.md`. Read `README.md` and the relevant architecture
   docs when unfamiliar with the area.
 
 ## Environments
 
 - The default dev/test environment alias is `5060`.
-- Environment topology lives in `docs/operations/environments/<alias>.yaml`.
+- Environment topology lives in `deploy/environments/<alias>.yaml`.
   The manifest is the source of truth for machines and role bindings.
 - Human-readable facts and snapshots live in
-  `docs/operations/environments/<alias>.md`.
+  `deploy/environments/<alias>.md`.
 - When a task touches an environment, before running commands, read the
   manifest and card for the alias the user named, or `5060` when no alias was
   named. If either file is missing, stop and tell the user instead of guessing.

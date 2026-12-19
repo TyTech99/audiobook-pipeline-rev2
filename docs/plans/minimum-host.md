@@ -5,7 +5,7 @@ Execution starts only after the operator's explicit go.
 This goal does not open these PRs and does not implement them.
 Redis, PostgreSQL, and the coordinator should run as the containers in `deploy/docker-compose.dev.yml`.
 The host keeps Docker Engine, the NVIDIA driver and toolkit on GPU nodes, a starter that only launches containers, and one-shot `audiobookctl`.
-The supervisor container waits on the operator. It contradicts ADR-003 and `docs/architecture/commissioning.md`. This plan does not edit those files.
+The supervisor container waits on the operator. It contradicts ADR-003 and `docs/explanation/commissioning.md`. This plan does not edit those files.
 PR order is mh-1, mh-3, then mh-2, then mh-4.
 
 ## How to read this
@@ -42,7 +42,7 @@ A later armed goal follows the workspace model map. Worker seats are DpBlu-Qwen3
   - [ ] mh-1 and mh-3 are independent and first. Both branch from `main`.
   - [ ] mh-2 after mh-1, and only after the written accept.
   - [ ] mh-4 after mh-2.
-- [ ] Hold the file boundaries. mh-1 touches only `cli/flows.py`, `cli/tests/test_flows.py`, and `deploy/docker-compose.dev.yml`. mh-3 touches only `cli/tests/test_no_host_worker.py`. mh-2 touches only `cli/flows.py`, `cli/hosts.py`, `cli/tests/test_flows.py`, `deploy/supervisor.Dockerfile`, `deploy/audiobook-supervisor.service`, and `supervisor/hardware.py`. mh-4 touches only `docs/decisions/003-jit-workers.md`, `docs/architecture/commissioning.md`, and `cli/tests/test_host_docs.py`.
+- [ ] Hold the file boundaries. mh-1 touches only `cli/flows.py`, `cli/tests/test_flows.py`, and `deploy/docker-compose.dev.yml`. mh-3 touches only `cli/tests/test_no_host_worker.py`. mh-2 touches only `cli/flows.py`, `cli/hosts.py`, `cli/tests/test_flows.py`, `deploy/supervisor.Dockerfile`, `deploy/audiobook-supervisor.service`, and `supervisor/hardware.py`. mh-4 touches only `docs/decisions/003-jit-workers.md`, `docs/explanation/commissioning.md`, and `cli/tests/test_host_docs.py`.
 - [ ] Hold the review gate. mh-1, mh-2, and mh-4 change an install interaction or an ADR. They wait for the operator's review in chat with screenshots and a video before they join the stack as merge-ready. mh-3 is not review-gated.
 
 ### PR mechanics, for every PR
@@ -203,7 +203,7 @@ Each live lane runs on its own cloud VM at the PR head. Drive the CLI through `c
 - [ ] Set the Linux unit and `deploy/audiobook-supervisor.service` to `docker run` with `/var/run/docker.sock` mounted. Do not pass `--gpus` and do not mount `/dev/nvidia*`.
 - [ ] Set the Windows task `AudiobookSupervisor` to a `docker run` of the same image with the named pipe for the Docker socket, not `python.exe -m supervisor`.
 - [ ] In `supervisor/hardware.py`, prefer a hardware JSON file written by the starter when `HARDWARE_FILE` is set. The starter may call `nvidia-smi` on the host and write that file. The container does not load `pynvml`.
-- [ ] Do not edit `docs/decisions/003-jit-workers.md` or `docs/architecture/commissioning.md` in this PR.
+- [ ] Do not edit `docs/decisions/003-jit-workers.md` or `docs/explanation/commissioning.md` in this PR.
 
 **You see.**
 
@@ -256,19 +256,19 @@ Each live lane runs on its own cloud VM at the PR head. Drive the CLI through `c
 **Files.**
 
 - [ ] Edit `docs/decisions/003-jit-workers.md`.
-- [ ] Edit `docs/architecture/commissioning.md`.
+- [ ] Edit `docs/explanation/commissioning.md`.
 - [ ] Create `cli/tests/test_host_docs.py`.
 
 **Build.**
 
-- [ ] In `docs/architecture/commissioning.md`, delete the sentence `Nothing in this document is implemented yet`. Describe the coordinator as the compose services and the supervisor as the container from mh-2.
+- [ ] In `docs/explanation/commissioning.md`, delete the sentence `Nothing in this document is implemented yet`. Describe the coordinator as the compose services and the supervisor as the container from mh-2.
 - [ ] Delete the install steps that put Python, Redis, and PostgreSQL on the coordinator host. Delete the install step that puts a supervisor virtualenv on the node.
 - [ ] Keep the sentence that Kubernetes is rejected. In `docs/decisions/003-jit-workers.md`, record that the supervisor process is a container with the Docker socket mounted, and that GPU devices stay on the worker containers.
 - [ ] Add `cli/tests/test_host_docs.py` to read those two files and assert the stale sentence is absent and the Kubernetes rejection is present.
 
 **You see.**
 
-- [ ] `docs/architecture/commissioning.md` does not contain `Nothing in this document is implemented yet`.
+- [ ] `docs/explanation/commissioning.md` does not contain `Nothing in this document is implemented yet`.
 - [ ] `docs/decisions/003-jit-workers.md` still contains the Kubernetes rejection.
 - [ ] The commissioning install steps name `docker compose` and do not name a host `venv` for the supervisor.
 
@@ -291,7 +291,7 @@ Each live lane runs on its own cloud VM at the PR head. Drive the CLI through `c
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
-- [ ] Metric. Count of the line `Nothing in this document is implemented yet` in `docs/architecture/commissioning.md`.
+- [ ] Metric. Count of the line `Nothing in this document is implemented yet` in `docs/explanation/commissioning.md`.
 - [ ] Probe. Run the search at trunk and at the head, interleaved.
 - [ ] Baseline. Record the trunk count first.
 - [ ] Rule. Fail when the head count is not 0.
@@ -352,7 +352,7 @@ mh-4 is the only PR that edits the ADR and commissioning. Until the operator lan
 
 ## Appendix D. Links and reading list
 
-Read before editing. `cli/flows.py`, `cli/realhost.py`, `cli/hosts.py`, `deploy/docker-compose.dev.yml`, `deploy/coordinator.Dockerfile`, `deploy/probe.Dockerfile`, `deploy/audiobook-supervisor.service`, `supervisor/docker_manager.py`, `supervisor/hardware.py`, `docs/decisions/003-jit-workers.md`, `docs/architecture/commissioning.md`, `docs/architecture/overview.md`, `worker/prep/README.md`, `worker/tts/README.md`.
+Read before editing. `cli/flows.py`, `cli/realhost.py`, `cli/hosts.py`, `deploy/docker-compose.dev.yml`, `deploy/coordinator.Dockerfile`, `deploy/probe.Dockerfile`, `deploy/audiobook-supervisor.service`, `supervisor/docker_manager.py`, `supervisor/hardware.py`, `docs/decisions/003-jit-workers.md`, `docs/explanation/commissioning.md`, `docs/explanation/overview.md`, `worker/prep/README.md`, `worker/tts/README.md`.
 
 mh-2 gets `pstack/skills/how/SKILL.md` and `pstack/skills/interrogate/SKILL.md` before the owner edits the unit. The other PRs are mechanical once mh-2's shape is fixed.
 
@@ -376,7 +376,7 @@ Windows uses `Python.Python.3.11` and `Docker.DockerDesktop`. `Docker.DockerDesk
 
 `worker/prep/README.md` and `worker/tts/README.md` say the workers are not implemented. Both files contain the line `Not yet implemented`.
 
-ADR-003 and `docs/architecture/commissioning.md` keep the supervisor on the host. ADR-003 describes workers as Docker containers started by a supervisor, rejects Kubernetes, and calls the idle remainder a tiny supervisor. Commissioning says the supervisor runs on the host under systemd because a container would nest the Docker socket and, on GPU nodes, the NVIDIA device mounts.
+ADR-003 and `docs/explanation/commissioning.md` keep the supervisor on the host. ADR-003 describes workers as Docker containers started by a supervisor, rejects Kubernetes, and calls the idle remainder a tiny supervisor. Commissioning says the supervisor runs on the host under systemd because a container would nest the Docker socket and, on GPU nodes, the NVIDIA device mounts.
 
 The commissioning sentence `Nothing in this document is implemented yet` is stale against `cli/` and `supervisor/`. Those packages exist and the tests under `cli/tests/` and `supervisor/tests/` exercise them. Trust the code.
 

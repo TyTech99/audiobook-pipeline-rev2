@@ -5,7 +5,7 @@ Installer-facing step-by-step for the storage dependency (#177 requirement
 supplies each, and which file each goes into. For the architecture and
 provisioning contract behind these values — the S3 seam, the prefix layout,
 the presigned URL flow — see
-[`docs/architecture/storage.md`](../docs/architecture/storage.md). This doc
+[`docs/explanation/storage.md`](../docs/explanation/storage.md). This doc
 points there instead of restating it.
 
 Grounded in code at commit `f7d45be`. Where the tooling cannot yet place a
@@ -62,7 +62,7 @@ So on the coordinator host, the installer writes `S3_ENDPOINT`,
    region, the installer must edit the `s3:` block in the installed
    `config/coordinator.yaml` directly — the env file alone cannot change
    them. This is a known defect; see
-   [`storage.md`, defect (b)](../docs/architecture/storage.md#defect-b-hardcoded-bucket-and-region-in-configcoordinatoryaml).
+   [`storage.md`, defect (b)](../docs/explanation/storage.md#defect-b-hardcoded-bucket-and-region-in-configcoordinatoryaml).
 2. **The install CLI only collects the endpoint.** `render_coordinator_env`
    writes `S3_ENDPOINT` and nothing else storage-related
    (`cli/_flows/config.py:35-45`); the state file exposes only `s3_endpoint`
@@ -86,11 +86,11 @@ and never hold long-lived S3 keys (#124 P2 ruling)"
 (`worker/common/storage.py:36-39`). So on each worker node, write `S3_ENDPOINT`
 and `S3_BUCKET` into `/etc/audiobook/node.env` — and **not** the keys.
 
-> Note: `docs/architecture/commissioning.md:28, 161-164` still shows
+> Note: `docs/explanation/commissioning.md:28, 161-164` still shows
 > `S3_ACCESS_KEY`/`S3_SECRET_KEY` in the node env for workers. That is stale
 > against the #124 P2 presign ruling the code implements; do not put worker S3
 > keys in `node.env`. Tracked as a contradiction in
-> [`storage.md`](../docs/architecture/storage.md#contradictions-with-177-beyond-the-two-known-defects).
+> [`storage.md`](../docs/explanation/storage.md#contradictions-with-177-beyond-the-two-known-defects).
 
 **Region note.** The worker backend takes a `region` argument defaulting to
 `us-east-1` (`worker/common/storage_backend.py:67`), but the worker settings
@@ -123,7 +123,7 @@ pipeline populates the three prefix trees itself as jobs run.
 
 1. Choose or create an S3-compatible bucket on an endpoint you control
    (AWS S3, MinIO, R2, B2 — see the provisioning runbook
-   [`docs/architecture/s3-provisioning.md`](../docs/architecture/s3-provisioning.md)).
+   [`docs/how-to/s3-provisioning.md`](../docs/how-to/s3-provisioning.md)).
    Record its **endpoint URL**, **bucket name**, and **region**.
 2. Create a least-privilege access key scoped to that bucket and the three
    prefix trees (policy in the runbook). Record the **access key** and
@@ -150,7 +150,7 @@ pipeline populates the three prefix trees itself as jobs run.
    No keys on the worker — credentials are minted per-object at claim time.
 6. Restart the coordinator and the supervisors so they pick up the new env.
 7. Verify before running a job — see the validation checklist in
-   [`docs/architecture/s3-provisioning.md`](../docs/architecture/s3-provisioning.md).
+   [`docs/how-to/s3-provisioning.md`](../docs/how-to/s3-provisioning.md).
 
 ## Shipping note
 

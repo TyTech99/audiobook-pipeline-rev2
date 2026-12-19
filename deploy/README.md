@@ -252,11 +252,11 @@ The update commands refuse to run on Windows, without root, against a source tha
 
 ## Usage
 
-Job submission and polling live in the [root README](../README.md#usage). The coordinator API reference is in [docs/api/coordinator-api.md](../docs/api/coordinator-api.md).
+Job submission and polling live in the [root README](../README.md#usage). The coordinator API reference is in [docs/reference/coordinator-api.md](../docs/reference/coordinator-api.md).
 
 ## Accept checks
 
-Run `deploy/accept-dev.sh` on a dev stand. It checks health, auth, and the node list. For a full accept procedure, see `docs/architecture/commissioning.md`.
+Run `deploy/accept-dev.sh` on a dev stand. It checks health, auth, and the node list. For a full accept procedure, see `docs/explanation/commissioning.md`.
 
 ## Artifacts in this directory
 
@@ -288,5 +288,5 @@ Set these in `/etc/audiobook/node.env` to point at a different registry or tag.
 ## See also
 
 - Root README for prerequisites, config, and usage.
-- `docs/architecture/commissioning.md` for the credential model, node states, and decommission.
-- `docs/api/coordinator-api.md` for the invite and register endpoints.
+- `docs/explanation/commissioning.md` for the credential model, node states, and decommission.
+- `docs/reference/coordinator-api.md` for the invite and register endpoints.

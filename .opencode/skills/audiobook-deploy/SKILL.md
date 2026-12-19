@@ -12,7 +12,7 @@ commands. Do not run raw `ssh`, `docker`, `systemctl`, `rsync`, or target-host
 ## Prepare
 
 1. Use the environment alias the user named. Default to `5060`.
-2. Read `docs/operations/environments/<alias>.yaml` and `<alias>.md`. If either
+2. Read `deploy/environments/<alias>.yaml` and `<alias>.md`. If either
    file is missing, stop and tell the user. Do not guess host or role topology.
 3. Confirm the source checkout is clean and the commit is committed and pushed
    to `origin`. Do not deploy uncommitted files.

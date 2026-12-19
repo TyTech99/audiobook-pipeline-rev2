@@ -112,7 +112,7 @@ The recipe package pre-supplies all engine capabilities and examples of annotati
 
 ## References
 
-- [Voice Recipe (current draft)](../docs/data-models/voice-recipe.md)
-- [Audiobook Package](../docs/data-models/audiobook-package.md)
-- [Narrator Script](../docs/data-models/narrator-script.md)
-- [Architecture Overview](../docs/architecture/overview.md)
+- [Voice Recipe (current draft)](../reference/voice-recipe.md)
+- [Audiobook Package](../reference/audiobook-package.md)
+- [Narrator Script](../reference/narrator-script.md)
+- [Architecture Overview](../explanation/overview.md)

@@ -31,7 +31,7 @@ instead of a flat text-to-speech read.
 The goal every recipe serves is **reproducing the author's intent**: the
 audiobook must sound like the author reading their own work aloud — their
 words, their intent, their pronunciations. That is the operator's locked
-principle "the narration is the author's reading" (docs/PRINCIPLES.md,
+principle "the narration is the author's reading" (docs/explanation/PRINCIPLES.md,
 wording locked 2026-11-19), and it cuts both ways: a recipe may never change
 what is read, and it may never deliver a flat read that loses how the author
 meant it. The recipe's scope is exactly the gap between those two duties —
@@ -45,7 +45,7 @@ narration; the delivery machinery around it belongs to the pipeline.
 | Recipe-specific (the narration) | Pipeline-standard (the delivery — not recipe identity) |
 |---|---|
 | The engine + pinned model weights (`model:`, the Dockerfile) | The ACX mastering chain (`mastering-chain.yaml` — identical in both shipped recipes) |
-| The reference voice (`voices/`, `tts.voice`) | Retail packaging (`packaging.yaml` — per docs/data-models/audiobook-package.md) |
+| The reference voice (`voices/`, `tts.voice`) | Retail packaging (`packaging.yaml` — per docs/reference/audiobook-package.md) |
 | Performance styles (`styles/`, `recipe.yaml styles:`) | M4B/MP3 container parameters, chapter marker styles |
 | The annotation contract (`engine/capabilities.yaml`) | Opening/closing credits, retail sample |
 | TTS performance knobs: pacing, emotion channels, priming, seed | QC thresholds and `qc-report.json` |
@@ -185,7 +185,7 @@ The narration blocks (`model`, `engine`, `styles`, `tts`) are the recipe;
 inherited from the pipeline's spec, not authored per recipe.
 
 Field-by-field tables for the schema live in
-[docs/data-models/voice-recipe.md](../docs/data-models/voice-recipe.md);
+[docs/reference/voice-recipe.md](../docs/reference/voice-recipe.md);
 that doc is the schema reference, this README describes the as-built.
 
 ## The shared library: `recipe/common/`
@@ -234,7 +234,7 @@ lives in this repo. The narration terms are recipe scope; the delivery terms
 
 | Term | Meaning | In the recipe |
 |---|---|---|
-| **the author's reading** | The operator's locked bar (docs/PRINCIPLES.md, principle 3): the audiobook must sound like the author reading their own work aloud — their words, their intent, their pronunciations. Intent is reproduced through delivery — style, prosody, pacing, pronunciation — never by editing what is read | The purpose of the whole performance layer below: styles and annotation cues steer delivery, and the clean script is never edited to chase it |
+| **the author's reading** | The operator's locked bar (docs/explanation/PRINCIPLES.md, principle 3): the audiobook must sound like the author reading their own work aloud — their words, their intent, their pronunciations. Intent is reproduced through delivery — style, prosody, pacing, pronunciation — never by editing what is read | The purpose of the whole performance layer below: styles and annotation cues steer delivery, and the clean script is never edited to chase it |
 
 ### The voice
 
@@ -303,7 +303,7 @@ The ACX numbers the pipeline enforces on every recipe's output:
 ### Retail packaging (the pipeline's output spec)
 
 The M4B/MP3 package is the pipeline's delivery format, defined in
-docs/data-models/audiobook-package.md — not recipe identity. The recipe
+docs/reference/audiobook-package.md — not recipe identity. The recipe
 container assembles it; the formats, credits, and retail sample are the
 pipeline's spec.
 
@@ -341,7 +341,7 @@ pipeline's spec.
 7. **Inherit the delivery chain, don't author it.** `mastering-chain.yaml`
    and `packaging.yaml` are pipeline-standard: the ACX chain is identical
    across recipes and the packaging follows
-   docs/data-models/audiobook-package.md. Copy them from an existing recipe
+   docs/reference/audiobook-package.md. Copy them from an existing recipe
    and leave the pipeline's bar alone.
 8. **Let the QC gates judge the narration.** The inherited thresholds —
    loudness in band, peak ≤ −3 dBTP, noise floor ≤ −60 dB, room tone 1–5 s —
@@ -377,13 +377,13 @@ new performance style), PATCH for a fix with no audible change.
 
 ## Further reading
 
-1. [docs/data-models/voice-recipe.md](../docs/data-models/voice-recipe.md) — the voice recipe schema: full field-definition tables, worker execution flow, consistency guarantees, versioning.
-2. [docs/PRINCIPLES.md](../docs/PRINCIPLES.md) — the operator's principles; principle 3, "the narration is the author's reading", is the intent bar every recipe serves.
-3. [docs/data-models/narrator-script.md](../docs/data-models/narrator-script.md) — the voice-agnostic script a recipe consumes.
-4. [docs/data-models/audiobook-package.md](../docs/data-models/audiobook-package.md) — the pipeline's output spec the recipe container assembles.
+1. [docs/reference/voice-recipe.md](../docs/reference/voice-recipe.md) — the voice recipe schema: full field-definition tables, worker execution flow, consistency guarantees, versioning.
+2. [docs/explanation/PRINCIPLES.md](../docs/explanation/PRINCIPLES.md) — the operator's principles; principle 3, "the narration is the author's reading", is the intent bar every recipe serves.
+3. [docs/reference/narrator-script.md](../docs/reference/narrator-script.md) — the voice-agnostic script a recipe consumes.
+4. [docs/reference/audiobook-package.md](../docs/reference/audiobook-package.md) — the pipeline's output spec the recipe container assembles.
 5. [docs/references/indexTTS-audiobook-guide.md](../docs/references/indexTTS-audiobook-guide.md) and [docs/references/qwenemotion-safe-words.md](../docs/references/qwenemotion-safe-words.md) — engine research the IndexTTS recipe is grounded in.
 6. [docs/references/candidate-annotation-prompt.md](../docs/references/candidate-annotation-prompt.md) — the annotation-prompt design line.
 7. [michael-cosyvoice/README.md](michael-cosyvoice/README.md) — the per-recipe README pattern: engine pins, known limits, build and test.
-8. [docs/architecture/overview.md](../docs/architecture/overview.md) — where the convert stage and recipe containers sit in the system.
+8. [docs/explanation/overview.md](../docs/explanation/overview.md) — where the convert stage and recipe containers sit in the system.
 9. ACX audio submission requirements: https://help.acx.com/s/article/what-are-the-acx-audio-submission-requirements
 10. Cross-speaker style transfer — Pan & He, "Cross-Speaker Style Transfer with Prosody Bottleneck in Neural Speech Synthesis" (Interspeech 2021): https://www.isca-archive.org/interspeech_2021/pan21d_interspeech.pdf, and Raitio & Sainio, "Cross-speaker style transfer for text-to-speech using data augmentation" (2022): https://arxiv.org/abs/2202.05083

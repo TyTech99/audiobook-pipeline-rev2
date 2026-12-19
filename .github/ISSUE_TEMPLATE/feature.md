@@ -12,7 +12,7 @@ assignees: ""
 
 ## Why
 
-<!-- The problem it solves. Link the use case in docs/use-cases.md or the
+<!-- The problem it solves. Link the use case in docs/explanation/use-cases.md or the
      design doc it belongs to, if one exists. -->
 
 ## Acceptance (required shape)

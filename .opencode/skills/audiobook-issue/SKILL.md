@@ -17,7 +17,7 @@ Read `AGENTS.md` before starting.
 ## Understand and change
 
 1. Read the issue and the relevant tests and code.
-2. Follow `docs/PRINCIPLES.md` and the architecture doc for the area.
+2. Follow `docs/explanation/PRINCIPLES.md` and the architecture doc for the area.
 3. Make the smallest change that fixes the issue. Keep behavior in one place.
 4. Add or update tests for the changed behavior.
 

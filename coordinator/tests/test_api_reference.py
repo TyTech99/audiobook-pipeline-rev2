@@ -8,9 +8,9 @@ Three guarantees:
    ``input_format``/``input_url``.
 2. ``schemas/job.json`` (the enforceable JSON contract for job submission)
    matches the implemented Pydantic model field-for-field.
-3. ``docs/api/openapi.json`` (the generated reference artifact) equals the
+3. ``docs/reference/openapi.json`` (the generated reference artifact) equals the
    live app's OpenAPI document. Regenerate it with
-   ``docs/api/generate_openapi.py`` after any route or model change.
+   ``docs/reference/generate_openapi.py`` after any route or model change.
 """
 
 import json
@@ -57,12 +57,12 @@ def test_job_json_schema_matches_model(app):
 def test_generated_openapi_reference_matches_app(app):
     path = REPO_ROOT / "docs" / "api" / "openapi.json"
     assert path.exists(), (
-        "docs/api/openapi.json is missing — regenerate with "
-        ".venv/bin/python docs/api/generate_openapi.py"
+        "docs/reference/openapi.json is missing — regenerate with "
+        ".venv/bin/python docs/reference/generate_openapi.py"
     )
     checked_in = json.loads(path.read_text())
     live = app.app.openapi()
     assert checked_in == live, (
-        "docs/api/openapi.json is stale — regenerate with "
-        ".venv/bin/python docs/api/generate_openapi.py and commit"
+        "docs/reference/openapi.json is stale — regenerate with "
+        ".venv/bin/python docs/reference/generate_openapi.py and commit"
     )

@@ -22,7 +22,7 @@
 
 ## Development
 
-1. Environment setup follows `docs/architecture/commissioning.md`.
+1. Environment setup follows `docs/explanation/commissioning.md`.
 2. Run tests from the repo root with `pytest` (configuration: `pytest.ini`).
 3. Use the dev/test environment as the working sandbox. Never point tests at a
    shared or backing Postgres/Redis instance; tests must fail safe to an
