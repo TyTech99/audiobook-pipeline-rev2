@@ -92,7 +92,7 @@ def master_wav(
 ) -> None:
     """Loudnorm to the declared target, resample to the pack rate, and
     append the declared room tone (adelay/apad filter chain)."""
-    af = f"loudnorm=I={target_lufs}:TP=-3:LRA=11,aresample={pack_rate}"
+    af = f"loudnorm=I={target_lufs}:TP=-3:LRA=11,aresample={pack_rate},alimiter=limit=0.645:level=false"
     if room_tone_af:
         af += f",{room_tone_af}"
     cmd = [

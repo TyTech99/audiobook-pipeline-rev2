@@ -148,7 +148,9 @@ def mastering_filter() -> str:
     af = f"loudnorm=I={i}:TP={tp}:LRA={lra}"
     if linear:
         af += ":linear=true"
-    af += f",aresample={freq}"
+    # Post-resample ceiling (-3.8 dBFS, level=false) absorbs resampling and AAC
+    # inter-sample overshoot so the packaged M4B stays <= -3.0 dBTP (ACX).
+    af += f",aresample={freq},alimiter=limit=0.645:level=false"
     return af
 
 
@@ -2058,6 +2060,13 @@ def main() -> int:
     mastered_dir = pathlib.Path(temp_dir) / "mastered"
     mastered_dir.mkdir(parents=True, exist_ok=True)
 
+    chapter_source_text = {
+        int(c.get("chapter", idx + 1)): " ".join(
+            str(seg.get("text") or "") for seg in (c.get("segments") or [])
+        )
+        for idx, c in enumerate(script.get("chapters") or [])
+    }
+
     mastered_chapters: list[pathlib.Path] = []
     for ch in chapter_info:
         # Chapters loaded from checkpoint already have their mastered WAV
@@ -2069,8 +2078,11 @@ def main() -> int:
         # #184: gate the mastered chapter BEFORE checkpointing it. The
         # checkpoint survives a failed attempt by design (#196/#201), so a
         # leak found after the copy is a leak the retry ships untouched.
+        ch_needles = leak_gate.filter_needles_for_source(
+            needles, chapter_source_text.get(int(ch["chapter"]), "")
+        )
         try:
-            gate_audio(mastered, needles, coverage, where=f"chapter {ch['chapter']}")
+            gate_audio(mastered, ch_needles, coverage, where=f"chapter {ch['chapter']}")
         except leak_gate.GateFailure as exc:
             return fail_on_gate(exc)
         coverage["chapters_checked"] += 1
