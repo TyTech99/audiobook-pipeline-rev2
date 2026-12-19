@@ -1042,7 +1042,7 @@ def annotate_chapter(
     style: str,
     style_desc: str,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-    """Annotate one chapter's segments (#112, per docs/tasks/recipe-schema.md).
+    """Annotate one chapter's segments (#112, per docs/reference/voice-recipe.md).
 
     Segments run SERIALLY with the previous segment's ending state passed
     into the next prompt; the chapter is an emotional reset point. Each
@@ -1865,7 +1865,7 @@ def main() -> int:
     # Stage 1 execution: annotate every non-checkpointed chapter BEFORE
     # task planning — chapters in parallel bounded by the declared LLM
     # seats, segments serial within a chapter with state passing (docs:
-    # recipe-schema.md Chunk Strategy). Cues are metadata keyed by
+    # voice-recipe.md chunk strategy). Cues are metadata keyed by
     # segment ID; the clean script stays the single text authority.
     chapters_to_annotate = [
         ch for ch in script["chapters"]

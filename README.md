@@ -1,6 +1,6 @@
 # Audiobook Pipeline Rev2
 
-Distributed PDF/EPUB to audiobook conversion pipeline. Two job types, two stages, local file storage.
+Distributed PDF/EPUB to audiobook conversion pipeline. Two job types, two stages: local file storage on a single host, or externally provisioned S3 across hosts.
 
 ## What it is
 
@@ -134,7 +134,7 @@ Local file storage under `STORAGE_ROOT`, default `/var/lib/audiobook`.
 - Prep packages: `file:///var/lib/audiobook/packages/{job_id}/`
 - Audio output: `file:///var/lib/audiobook/audio/{job_id}/`
 
-No S3 required. The `s3:` blocks in config files are optional and unused in local-file mode.
+Local file storage is valid only when the Coordinator and workers share one host/filesystem. Multi-host environments must use the `s3` backend with an externally provisioned bucket whose credentials are brought into the Coordinator setup; the `s3:` blocks are unused in local-file mode.
 
 ## Usage
 

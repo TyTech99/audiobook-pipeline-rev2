@@ -2,7 +2,7 @@
 subject engine from its declared capabilities (#112).
 
 Documented requirements (docs/reference/voice-recipe.md:292-302,
-docs/tasks/recipe-schema.md:21-43, docs/reference/narrator-script.md):
+docs/reference/narrator-script.md):
 
 - The annotation prompt is ASSEMBLED from: engine capabilities +
   markup examples + style prompt + previous chunk state + chunk text.

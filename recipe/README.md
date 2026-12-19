@@ -381,8 +381,8 @@ new performance style), PATCH for a fix with no audible change.
 2. [docs/explanation/PRINCIPLES.md](../docs/explanation/PRINCIPLES.md) — the operator's principles; principle 3, "the narration is the author's reading", is the intent bar every recipe serves.
 3. [docs/reference/narrator-script.md](../docs/reference/narrator-script.md) — the voice-agnostic script a recipe consumes.
 4. [docs/reference/audiobook-package.md](../docs/reference/audiobook-package.md) — the pipeline's output spec the recipe container assembles.
-5. [docs/references/indexTTS-audiobook-guide.md](../docs/references/indexTTS-audiobook-guide.md) and [docs/references/qwenemotion-safe-words.md](../docs/references/qwenemotion-safe-words.md) — engine research the IndexTTS recipe is grounded in.
-6. [docs/references/candidate-annotation-prompt.md](../docs/references/candidate-annotation-prompt.md) — the annotation-prompt design line.
+5. [ggardner-indextts/engine/qwenemotion-safe-words.md](ggardner-indextts/engine/qwenemotion-safe-words.md) — empirically verified QwenEmotion safe-word mapping the IndexTTS annotation directions are grounded in.
+6. [michael-cosyvoice/engine/annotation-prompt.j2](michael-cosyvoice/engine/annotation-prompt.j2) and [ggardner-indextts/engine/annotation-prompt.j2](ggardner-indextts/engine/annotation-prompt.j2) — the system-built annotation prompt templates (#112).
 7. [michael-cosyvoice/README.md](michael-cosyvoice/README.md) — the per-recipe README pattern: engine pins, known limits, build and test.
 8. [docs/explanation/overview.md](../docs/explanation/overview.md) — where the convert stage and recipe containers sit in the system.
 9. ACX audio submission requirements: https://help.acx.com/s/article/what-are-the-acx-audio-submission-requirements

@@ -8,7 +8,7 @@ The audiobook pipeline is a distributed job processing system with three main co
 2. **Workers** — Stateless processing units (prep or TTS)
 3. **Supervisors** — Per-node process managers that JIT-start workers
 
-Voice recipes live in a **separate git repo** from the pipeline code. This enables both systems to iterate independently.
+Voice recipes live in this repo under `recipe/`, one directory per recipe, each built as its own Docker image.
 
 ## Component Responsibilities
 
